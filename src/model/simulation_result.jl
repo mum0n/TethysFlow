@@ -1,6 +1,4 @@
-# ==============================================================================
-#  simulation_result.jl -- the handover between the two halves
-# ==============================================================================
+# --- simulation_result.jl: TethysFlow / TethysDrift handover contract ---
 #
 #  THE ONE COUPLING BETWEEN TethysFlow AND TethysDrift.
 #
@@ -15,15 +13,12 @@
 #  Two stores, two jobs, and the split is deliberate:
 #
 #    JLD2     the checkpoint. Restart capacity. Oceananigans' own Checkpointer and JLD2Writer
-#             write this, so restart rides the writer that exists rather than one we would
-#             have to write and verify.
+#             write this, so restart uses the existing writer rather than constructing a separate one.
 #    YAXArray the output. Model slices, with metadata attached to the variables so a reader
 #             can name what it reads and find its units without guessing.
 #
-#  Why a location rather than an object: the two halves are separate packages and the ocean
-#  half finishes before the larval half starts. Handing over a live object would make them
-#  agree on Oceananigans' version, the architecture, and to run in one process -- which is
-#  the coupling this split exists to remove. A path is a path.
+#  Handing over a path decouples the hydrodynamic and particle-tracking packages so they do
+#  not need to share an Oceananigans version, architecture, or process.
 #
 #  ---------------------------------------------------------------------------
 #  A measured constraint on the YAXArray store, recorded because it costs a workaround
@@ -193,16 +188,19 @@ end
 
 `:yaxarray` for a YAXArray/Zarr store, `:jld2` for a JLD2 archive, from what is on disk.
 
-Resolved from the store itself and never from the suffix. Two checks run, because a Zarr store
-carries its own `.zgroup` marker while a JLD2 file does not, and telling them apart from a
-suffix is how a reader opens the wrong thing and reports success.
+Resolved from the existing store on disk when present (`.zgroup` directory selects `:yaxarray`
+and an existing file selects `:jld2`), falling back to the `.jld2` suffix when creating
+a new target path.
 """
 function _infer_result_format(path::AbstractString)
     path = abspath(path)
     if isdir(path) && isfile(joinpath(path, ".zgroup"))
         return :yaxarray
     end
-    return isfile(path) ? :jld2 : :yaxarray
+    if isfile(path) || (endswith(lowercase(path), ".jld2") && !isdir(path))
+        return :jld2
+    end
+    return :yaxarray
 end
 
 # ---- encoding, because JSON has no tuples ----------------------------------
@@ -296,7 +294,7 @@ function _write_ocean_metadata_jld2(path::AbstractString, metadata::Dict{Symbol,
     p = abspath(path)
     mkpath(dirname(p))
     open(_metadata_sidecar(p), "w") do io
-        JSON3.write(io, Dict{String, Any}(k => _encode_metadata_value(v)
+        JSON3.write(io, Dict{String, Any}(String(k) => _encode_metadata_value(v)
                                           for (k, v) in metadata))
     end
     return nothing
@@ -320,17 +318,23 @@ function _write_ocean_metadata_yaxarray(store_path::AbstractString,
     p = abspath(store_path)
     mkpath(p)
 
-    attrs = Dict{String, Any}()
-        contract = string.(OCEAN_PARAMETER_KEYS)
-        for (k, v) in metadata
-            name = String(k)
-            name in contract || error(
-                "Ocean parameter `$(name)` is not part of the contract. The parameters the larval " *
-                "half may rely on are $(contract). Add it to `OCEAN_PARAMETER_KEYS` rather than " *
-                "recording it beside them, or it becomes a second contract.")
-            attrs["ocean_$(name)"] = _encode_metadata_value(v)
-        end
-    open(joinpath(p, ".zattrs"), "w") do io
+    zattrs_path = joinpath(p, ".zattrs")
+    attrs = if isfile(zattrs_path)
+        Dict{String, Any}(string(k) => v for (k, v) in JSON3.read(read(zattrs_path, String)))
+    else
+        Dict{String, Any}()
+    end
+
+    contract = string.(OCEAN_PARAMETER_KEYS)
+    for (k, v) in metadata
+        name = String(k)
+        name in contract || error(
+            "Ocean parameter `$(name)` is not part of the contract. The parameters the larval " *
+            "half may rely on are $(contract). Add it to `OCEAN_PARAMETER_KEYS` rather than " *
+            "recording it beside them, or it becomes a second contract.")
+        attrs["ocean_$(name)"] = _encode_metadata_value(v)
+    end
+    open(zattrs_path, "w") do io
         JSON3.write(io, attrs)
     end
     return nothing
@@ -342,7 +346,6 @@ function _read_ocean_metadata_yaxarray(path::AbstractString)
     if isfile(attrs_path)
         parsed = JSON3.read(read(attrs_path, String))
         metadata = Dict{Symbol, Any}()
-        contract = string.(OCEAN_PARAMETER_KEYS)
         for (k, v) in pairs(parsed)
             name = String(k)
             startswith(name, "ocean_") || continue

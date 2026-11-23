@@ -1,26 +1,13 @@
-# ==============================================================================
-#  TethysFlowRun.jl -- CLI for the ocean half
-# ==============================================================================
+# --- TethysFlowRun.jl: Hydrodynamic CLI ---
 #
-#  This file holds CLI interaction only: environment bootstrap, flag parsing, and dispatch.
-#  The segments -- data, grid, model, simulation -- are `src/driver.jl`, imported
-#  below, because a script that defines the behaviour is a script nobody can test and
-#  `Pkg.test` cannot reach a function a script defines. `run_segments` composes them in the
-#  dependency order `run_production_pipeline` uses.
+# CLI entry point for environment bootstrap, flag parsing, and segment dispatch
+# to `src/driver.jl`. Larval tracking, metrics, and figure segments belong to
+# `TethysDrift`.
 #
-#  What is deliberately NOT here: the larval segments (--track, --metrics, --viz,
-#  --figures). They belong to `TethysDrift/TethysDriftRun.jl`, which tracks
-#  through the flow solution this script produces. A driver holding both would be the
-#  coupling SPLIT_PLAN.md section 1 exists to remove.
-#
-#  Usage:
-#      julia --project=. TethysFlowRun.jl --help
-#      julia --project=. TethysFlowRun.jl --all
-#      julia --project=. TethysFlowRun.jl --grid
-#
-#  Every name this script imports was checked with `isdefined` against the loaded package,
-#  not assumed: it dispatches to functions `src/driver.jl` actually defines.
-# ==============================================================================
+# Usage:
+#   julia --project=. TethysFlowRun.jl --help
+#   julia --project=. TethysFlowRun.jl --all
+#   julia --project=. TethysFlowRun.jl --grid
 
 # Auto-discover and activate this package's environment when run as a script.
 #
@@ -64,14 +51,12 @@ if !isempty(PROGRAM_FILE) && abspath(PROGRAM_FILE) == _THIS_SCRIPT &&
 end
 
 using TethysFlow
-const TethysFlow = TethysFlow
 using TethysFlow: configuration_to_options,
     options_to_configuration, save_configuration, resolve_config_name, load_configuration,
     run_segment_data, run_segment_grid, run_segment_model,
     run_segment_simulation, run_segment_viz, HydrodynamicOptions,
     output_zarr_path
 using Tethys
-const Tethys = Tethys
 using TOML
 
 """
@@ -93,14 +78,15 @@ function display_help(io::IO = stdout)
       --sim       Integrate the primitive equations and write the flow solution.
 
     End to end:
-      --all        data through --sim: produce the flow solution, then stop.
+      --all             --data through --viz: produce the flow solution, figures, and animations.
+      --segment=STAGE   Run a specific segment (data, grid, model, sim, viz, all).
 
     From a run that has already finished:
-      --viz        Draw this half's figures from the stored flow solution. It reads
-                  the output store and needs nothing else, so it runs against a run
-                  that finished hours ago. The larval half's own figures -- the
-                  trajectories, the connectivity -- are the larval package's, drawn
-                  by its own --viz.
+      --viz             Draw this half's figures from the stored flow solution. It reads
+                        the output store and needs nothing else, so it runs against a run
+                        that finished hours ago. The larval half's own figures -- the
+                        trajectories, the connectivity -- are the larval package's, drawn
+                        by its own --viz.
 
     Configuration:
       --config=FILE      A path, or a name resolved against configs/.
@@ -109,21 +95,23 @@ function display_help(io::IO = stdout)
       --save-config[=D]  Write the fully-resolved configuration, then exit.
 
     Clearing what a previous run left behind:
-      --overwrite        Overwrite the MODEL RESULTS: the output store and the
+      --overwrite, --fresh
+                         Overwrite the MODEL RESULTS: the output store and the
                          checkpoints. The downloaded store -- the ingested bathymetry,
                          coastline, winds and vertical grid -- is KEPT, so the run does
                          not fetch them again. This is the answer to the deletion
                          question: the flag says yes, and it does not ask again.
-      --blank_state      Wipe ALL of this run's state, the downloaded store included: the
+      --blank-state, --blank_state
+                         Wipe ALL of this run's state, the downloaded store included: the
                          next run fetches everything again.
       --help, -h         This message.
 
     Two configurations:
-      default         Cape Breton : small box, low resolution, 3 days,
-                      keyless data (etopo2022 bathymetry, WOA23, open_meteo
-                      winds, synthetic edges). For demos and error testing.
-       scotian_shelf   The full snow-crab Scotian Shelf domain, nwa_bathymetry
-                       and GLORYS12V1 (Copernicus Marine account required).
+      default            Cape Breton : small box, low resolution, 3 days,
+                         keyless data (etopo2022 bathymetry, WOA23, open_meteo
+                         winds, synthetic edges). For demos and error testing.
+      scotian_shelf      The full snow-crab Scotian Shelf domain, nwa_bathymetry
+                         and GLORYS12V1 (Copernicus Marine account required).
     """)
     return nothing
 end
@@ -131,38 +119,67 @@ end
 """
     parse_args(args::Vector{String}) -> Dict{String, Any}
 
-The whole flag vocabulary in one place. An unrecognised flag is an error rather than silence:
-a typo like `--trak` would otherwise fall through to the default segment and quietly do the
-wrong thing, which is the failure a CLI should refuse.
+Unrecognized flags raise an error so typos such as `--trak` do not invoke the default
+segment.
 """
 function parse_args(args::Vector{String})
     out = Dict{String, Any}(
         "segments" => String[], "config" => "", "save_config" => nothing,
         "output_dir" => "", "all" => false, "overwrite" => false, "blank_state" => false,
         "help" => false, "viz" => false)
-    for a in args
+    i = 1
+    while i <= length(args)
+        a = args[i]
         if a in ("--data", "--grid", "--model", "--sim")
             push!(out["segments"], replace(a, "--" => ""))
+            i += 1
         elseif a == "--all"
             out["all"] = true
+            i += 1
         elseif a == "--viz"
             out["viz"] = true
+            i += 1
         elseif a in ("--help", "-h")
             out["help"] = true
+            i += 1
         elseif a in ("--overwrite", "--fresh")
             out["overwrite"] = true
+            i += 1
         elseif a in ("--blank_state", "--blank-state")
             out["blank_state"] = true
+            i += 1
         elseif a == "--save-config"
-            out["save_config"] = ""
+            if i < length(args) && !startswith(args[i + 1], "-")
+                out["save_config"] = args[i + 1]
+                i += 2
+            else
+                out["save_config"] = ""
+                i += 1
+            end
         elseif startswith(a, "--save-config=")
             out["save_config"] = split(a, "=", limit = 2)[2]
+            i += 1
+        elseif a == "--config"
+            i < length(args) || error("Missing value for --config")
+            out["config"] = args[i + 1]
+            i += 2
         elseif startswith(a, "--config=")
             out["config"] = split(a, "=", limit = 2)[2]
+            i += 1
+        elseif a == "--output-dir"
+            i < length(args) || error("Missing value for --output-dir")
+            out["output_dir"] = args[i + 1]
+            i += 2
         elseif startswith(a, "--output-dir=")
             out["output_dir"] = split(a, "=", limit = 2)[2]
+            i += 1
+        elseif a == "--segment"
+            i < length(args) || error("Missing value for --segment")
+            push!(out["segments"], args[i + 1])
+            i += 2
         elseif startswith(a, "--segment=")
             push!(out["segments"], split(a, "=", limit = 2)[2])
+            i += 1
         else
             error("Unknown flag: $(a). Run with --help.")
         end
@@ -207,7 +224,11 @@ The resolved configuration as the model builders take it. `load_configuration` r
 and validates its sections against the domain map, so a misspelled section is an error here
 rather than a silent default later.
 """
-function load_options(flag::AbstractString; overwrite::Bool = false)
+function load_options(
+    flag::AbstractString;
+    overwrite::Bool = false,
+    output_dir::AbstractString = ""
+)
     cfg_path = resolve_config_file(flag)
     cfg = load_configuration(cfg_path)
     if overwrite
@@ -215,6 +236,13 @@ function load_options(flag::AbstractString; overwrite::Bool = false)
             cfg["storage"] = Dict{String, Any}()
         end
         cfg["storage"]["overwrite"] = true
+    end
+    if !isempty(strip(output_dir))
+        if !haskey(cfg, "storage")
+            cfg["storage"] = Dict{String, Any}()
+        end
+        cfg["storage"]["output_dir"] = String(output_dir)
+        delete!(cfg["storage"], "output_path")
     end
     # The configuration's own name is passed on: it is what names this run's directory in
     # the lakehouse when the configuration does not name one itself.
@@ -279,22 +307,39 @@ takes the previous one's result exactly as `run_production_pipeline` does -- the
 the grid's immersed wrapper and Segment 1's wind stress; the simulation step gets the
 model -- so a partial run and a full run reach the same code path.
 
-Returns `(data, grid, model, sim)`, with `nothing` in the slots not run.
+Returns `(data, grid, model, sim, viz)`, with `nothing` in the slots not run.
 """
 function run_segments(opts::HydrodynamicOptions, requested::Vector{String})
-    order = String.(requested)
-    unknown = filter(s -> s ∉ SEG_CHAIN, order)
+    order = String[]
+    for s in requested
+        if s == "all"
+            append!(order, SEG_CHAIN)
+            push!(order, "viz")
+        else
+            push!(order, String(s))
+        end
+    end
+    valid_segments = (SEG_CHAIN..., "viz")
+    unknown = filter(s -> s ∉ valid_segments, order)
     isempty(unknown) || error("Unknown segment(s): $(join(unknown, ", ")). Known: " *
-                              "$(join(SEG_CHAIN, ", ")).")
+                              "$(join(valid_segments, ", ")).")
 
-    # Furthest requested segment defines how far down the chain to run, and every segment
-    # before it runs too because a later one builds on an earlier one's state -- the model
-    # needs the grid's immersed wrapper, the simulation needs the model. An empty request
-    # stops after the model (data, grid, model); `--all` runs every segment.
-    target_idx = isempty(order) ? 3 : maximum(i -> findfirst(==(i), SEG_CHAIN), order)
-    plan = collect(1:target_idx)
+    run_viz = "viz" in order
+    chain_req = filter(!=("viz"), order)
 
-    data_res = grid_res = model_res = sim_res = nothing
+    # Furthest requested model-chain segment defines how far down SEG_CHAIN to run, and
+    # every prerequisite before it runs as well. An empty request stops after the model
+    # (data, grid, model); requesting "viz" alone runs only visualisation against an
+    # existing store.
+    plan = if isempty(order)
+        collect(1:3)
+    elseif isempty(chain_req)
+        Int[]
+    else
+        collect(1:maximum(i -> findfirst(==(i), SEG_CHAIN), chain_req))
+    end
+
+    data_res = grid_res = model_res = sim_res = viz_res = nothing
     for i in plan
         seg = SEG_CHAIN[i]
         if seg == "data"
@@ -303,14 +348,21 @@ function run_segments(opts::HydrodynamicOptions, requested::Vector{String})
             grid_res = run_segment_grid(; opts = opts)
         elseif seg == "model"
             tau_x, tau_y = isnothing(data_res) ? (1e-4, 0.0) : (data_res.tau_x, data_res.tau_y)
+            wind_file = isnothing(data_res) ? "" : data_res.projected_wind_file
             model_res = run_segment_model(; opts = opts,
                                           immersed_grid = grid_res.immersed_grid,
+                                          projection = grid_res.projection,
+                                          wind_file = wind_file,
                                           tau_x = tau_x, tau_y = tau_y)
         elseif seg == "sim"
-            sim_res = run_segment_simulation(; opts = opts, model = model_res.model)
+            sim_res = run_segment_simulation(; opts = opts, model = model_res.model,
+                                               projection = grid_res.projection)
         end
     end
-    return (data = data_res, grid = grid_res, model = model_res, sim = sim_res)
+    if run_viz
+        viz_res = run_segment_viz(; opts = opts)
+    end
+    return (data = data_res, grid = grid_res, model = model_res, sim = sim_res, viz = viz_res)
 end
 
 function main(args::Vector{String})
@@ -318,10 +370,15 @@ function main(args::Vector{String})
     flags["help"] && return display_help()
 
     opts = try
-        load_options(flags["config"]; overwrite = flags["overwrite"] || flags["blank_state"])
+        load_options(
+            flags["config"];
+            overwrite = flags["overwrite"] || flags["blank_state"],
+            output_dir = flags["output_dir"]
+        )
     catch err
-        println("Configuration error: $(sprint(showerror, err))")
-        return display_help()
+        println(stderr, "Configuration error: $(sprint(showerror, err))")
+        display_help(stderr)
+        rethrow(err)
     end
     cfg_file = resolve_config_file(flags["config"])
 
@@ -340,7 +397,9 @@ function main(args::Vector{String})
             error("--save-config writes the resolved configuration and exits; it cannot also " *
                   "clear a previous run's state. Run them one at a time.")
         end
-        dest = isempty(flags["save_config"]) ? cfg_file : flags["save_config"]
+        dest = isempty(flags["save_config"]) ?
+            joinpath(opts.output_dir, "resolved_config.toml") : flags["save_config"]
+        mkpath(dirname(abspath(dest)))
         save_configuration(options_to_configuration(opts), dest)
         println("Resolved configuration written to $(dest)")
         return nothing
@@ -349,10 +408,9 @@ function main(args::Vector{String})
     # --all runs the whole chain, data through the simulation. The segment functions are
     # the package's own `src/driver.jl`, imported above; this script only decides how far
     # down the chain to go and then dispatches.
-    if flags["viz"]
-        # The figures are drawn from the store a run left behind, so they need none of
-        # the segments: `--viz` on its own is a complete request. It is also the one
-        # request that cannot be combined with a request to wipe that store.
+    requested = flags["all"] ? SEG_CHAIN : flags["segments"]
+    if (flags["viz"] && isempty(requested)) || (requested == ["viz"])
+        # Standalone `--viz` / `--segment=viz` draws figures from an existing store and cannot wipe it.
         if flags["overwrite"] || flags["blank_state"]
             error("--viz draws the figures from the store a run left behind, so it cannot " *
                   "also overwrite or wipe that store.")
@@ -360,7 +418,6 @@ function main(args::Vector{String})
         run_segment_viz(; opts = opts)
         return nothing
     end
-    requested = flags["all"] ? SEG_CHAIN : flags["segments"]
     isempty(requested) && return display_help()
 
     # The state a previous run left behind is cleared BEFORE the segments run, so the run
@@ -375,6 +432,9 @@ function main(args::Vector{String})
     end
 
     results = run_segments(opts, requested)
+    if flags["viz"] && !("viz" in requested)
+        run_segment_viz(; opts = opts)
+    end
     return nothing
 end
 

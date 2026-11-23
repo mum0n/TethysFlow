@@ -47,15 +47,11 @@ export
     reproject_to_geographic,
     optimal_shelf_rotation_angle
 
-# ==============================================================================
-# Geodetic Constants
-# ==============================================================================
+# --- Geodetic Constants ---
 const EARTH_MEAN_RADIUS = 6371000.0
 const EARTH_ROTATION_RATE = 7.292115e-5
 
-# ==============================================================================
-# Projected Coriolis Parameter (Oceananigans Integration)
-# ==============================================================================
+# --- Projected Coriolis Parameter (Oceananigans Integration) ---
 
 """
     ProjectedBetaPlane{S, FT} <: Oceananigans.Coriolis.AbstractRotation{S}
@@ -85,23 +81,32 @@ struct ProjectedBetaPlane{S, FT} <: AbstractRotation{S}
     f₀     :: FT
     βx     :: FT
     βy     :: FT
+    x₀     :: FT
+    y₀     :: FT
 end
 
 
 """
-    ProjectedBetaPlane(FT = Float64; latitude, angle_deg = 0.0, scheme = EnstrophyConserving())
+    ProjectedBetaPlane(FT = Float64; latitude, angle_deg = 0.0,
+                       x0 = 0.0, y0 = 0.0, scheme = EnstrophyConserving())
 
 Construct a `ProjectedBetaPlane` centered at geographic `latitude` with orientation
-angle `angle_deg` in degrees counter-clockwise from East.
+angle `angle_deg` in degrees counter-clockwise from East and planar origin `(x0, y0)`.
 """
 function ProjectedBetaPlane(
     FT = Float64;
     latitude::Real,
     angle_deg::Real = 0.0,
+    x0::Real = 0.0,
+    y0::Real = 0.0,
     scheme = EnstrophyConserving(),
     rotation_rate::Real = EARTH_ROTATION_RATE,
     radius::Real = EARTH_MEAN_RADIUS
 )
+    -90.0 <= latitude <= 90.0 ||
+        throw(ArgumentError("latitude must be in [-90, 90], got $(latitude)"))
+    radius > 0.0 ||
+        throw(ArgumentError("radius must be positive, got $(radius)"))
     phi0_rad = deg2rad(Float64(latitude))
     theta_rad = deg2rad(Float64(angle_deg))
 
@@ -111,26 +116,33 @@ function ProjectedBetaPlane(
     bx = beta * sin(theta_rad)
     by = beta * cos(theta_rad)
 
-    return ProjectedBetaPlane(scheme, convert(FT, f0), convert(FT, bx), convert(FT, by))
+    return ProjectedBetaPlane(
+        scheme, convert(FT, f0), convert(FT, bx), convert(FT, by),
+        convert(FT, x0), convert(FT, y0)
+    )
 end
 
 @inline fᶠᶠᵃ(i, j, k, grid, coriolis::ProjectedBetaPlane) =
     coriolis.f₀ +
-    coriolis.βx * xnode(i, j, k, grid, Face(), Face(), Center()) +
-    coriolis.βy * ynode(i, j, k, grid, Face(), Face(), Center())
+    coriolis.βx * (xnode(i, j, k, grid, Face(), Face(), Center()) - coriolis.x₀) +
+    coriolis.βy * (ynode(i, j, k, grid, Face(), Face(), Center()) - coriolis.y₀)
 
 @inline fᶜᶜᵃ(i, j, k, grid, coriolis::ProjectedBetaPlane) =
     coriolis.f₀ +
-    coriolis.βx * xnode(i, j, k, grid, Center(), Center(), Center()) +
-    coriolis.βy * ynode(i, j, k, grid, Center(), Center(), Center())
+    coriolis.βx * (xnode(i, j, k, grid, Center(), Center(), Center()) - coriolis.x₀) +
+    coriolis.βy * (ynode(i, j, k, grid, Center(), Center(), Center()) - coriolis.y₀)
 
 Adapt.adapt_structure(to, pbp::ProjectedBetaPlane) =
     ProjectedBetaPlane(
         Adapt.adapt(to, pbp.scheme),
         Adapt.adapt(to, pbp.f₀),
         Adapt.adapt(to, pbp.βx),
-        Adapt.adapt(to, pbp.βy)
+        Adapt.adapt(to, pbp.βy),
+        Adapt.adapt(to, pbp.x₀),
+        Adapt.adapt(to, pbp.y₀)
     )
+
+Oceananigans.Architectures.on_architecture(to, pbp::ProjectedBetaPlane) = Adapt.adapt(to, pbp)
 
 function Base.summary(pbp::ProjectedBetaPlane{S, FT}) where {S, FT}
     return "ProjectedBetaPlane{$FT}(f₀=$(pbp.f₀), βx=$(pbp.βx), βy=$(pbp.βy))"

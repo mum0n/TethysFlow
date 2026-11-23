@@ -23,10 +23,10 @@ Mask matrix values below bathymetry (land cells) to NaN for transparent renderin
 # Outputs
 - `mat`: Modified matrix with land cells set to NaN
 """
-function mask_bathy!(mat::AbstractMatrix, bathy::AbstractMatrix, k::Int)
+function mask_bathy!(mat::AbstractMatrix, bathy::AbstractMatrix, k::Int; z_val::Real = 0.0)
     nx, ny = size(mat)
     for i in 1:nx, j in 1:ny
-        if !isnan(bathy[i, j]) && bathy[i, j] >= 0.0
+        if !isnan(bathy[i, j]) && bathy[i, j] >= z_val
             mat[i, j] = NaN
         end
     end
@@ -45,7 +45,7 @@ end
         title::Union{Nothing, AbstractString} = nothing
     ) -> Figure
 
-Generate a comprehensive 6-panel dashboard combining key hydrodynamic and Lagrangian diagnostics.
+Generate a 6-panel figure of hydrodynamic fields and Lagrangian particle diagnostics.
 
 Panels:
 1. Horizontal current speed (|u_h|) with vector field quiver overlay
@@ -90,7 +90,7 @@ function plot_multi_panel_dashboard(
     lons = hydro.lons
     lats = hydro.lats
     depths = hydro.depths
-    k_surf = 1  # surface layer
+    k_surf = argmin(abs.(depths))  # surface layer
 
     # The seabed, on the model's own grid, is what says where the sea floor is: it is
     # what decides which cells are land and which are water, and a bathymetry carried at
@@ -123,22 +123,39 @@ function plot_multi_panel_dashboard(
     ax1 = Axis(fig[1, 1], title = "Surface Current Speed |u_h| (cm/s)",
                xlabel = "Longitude (°E)", ylabel = "Latitude (°N)", aspect = DataAspect())
     speed_surf = Float64.(hydro.speed[:, :, k_surf] .* 100.0)
-    has_bathy && mask_bathy!(speed_surf, bathy, k_surf)
-    hm1 = heatmap!(ax1, lons, lats, speed_surf, colormap = :viridis, nan_color = :transparent)
+    has_bathy && mask_bathy!(speed_surf, bathy, k_surf; z_val = depths[k_surf])
+    hm1 = heatmap!(
+        ax1, lons, lats, speed_surf;
+        colormap = :viridis,
+        colorrange = _field_colorrange(speed_surf),
+        nan_color = :transparent
+    )
     # Arrows over the surface current. `quiver!` is deprecated in Makie in favour of
     # `arrows2d!`, and `arrowsize` in favour of `tipwidth`/`tiplength`; the advection
     # figure already draws its vectors that way, and a figure that warns is a figure
     # whose next failure is a warning nobody reads.
     q_pts = Point2f[]
     q_dirs = Vec2f[]
+    u_surf = Float64.(hydro.u[:, :, k_surf]) .* 100.0
+    v_surf = Float64.(hydro.v[:, :, k_surf]) .* 100.0
+    if has_bathy
+        mask_bathy!(u_surf, bathy, k_surf; z_val = depths[k_surf])
+        mask_bathy!(v_surf, bathy, k_surf; z_val = depths[k_surf])
+    end
     for j in 1:3:length(lats), i in 1:3:length(lons)
-        uu = Float64(hydro.u[i, j, k_surf]) * 100.0
-        vv = Float64(hydro.v[i, j, k_surf]) * 100.0
-        (isnan(uu) || isnan(vv)) && continue
+        uu = u_surf[i, j]
+        vv = v_surf[i, j]
+        (isfinite(uu) && isfinite(vv)) || continue
         push!(q_pts, Point2f(lons[i], lats[j]))
-        push!(q_dirs, Vec2f(uu * 0.4, vv * 0.4))
+        push!(q_dirs, Vec2f(uu, vv))
     end
     if !isempty(q_pts)
+        max_mag = maximum(d -> hypot(d[1], d[2]), q_dirs)
+        if max_mag > 0.0f0
+            span = max(abs(Float64(lons[end] - lons[1])), abs(Float64(lats[end] - lats[1])))
+            scale = Float32((0.035 * span) / max_mag)
+            q_dirs .= [Vec2f(d[1] * scale, d[2] * scale) for d in q_dirs]
+        end
         if isdefined(Makie, :arrows2d!)
             arrows2d!(ax1, q_pts, q_dirs,
                       tipwidth = 6, tiplength = 10, lengthscale = 1.0,
@@ -156,9 +173,17 @@ function plot_multi_panel_dashboard(
     ax2 = Axis(fig[1, 3], title = "Surface Temperature (°C)",
                xlabel = "Longitude (°E)", ylabel = "Latitude (°N)", aspect = DataAspect())
     temp_surf = Float64.(hydro.temperature[:, :, k_surf])
-    has_bathy && mask_bathy!(temp_surf, bathy, k_surf)
-    hm2 = heatmap!(ax2, lons, lats, temp_surf, colormap = :thermal, nan_color = :transparent)
-    contour!(ax2, lons, lats, temp_surf, levels = -2:1:20, color = :white, linewidth = 0.5)
+    has_bathy && mask_bathy!(temp_surf, bathy, k_surf; z_val = depths[k_surf])
+    hm2 = heatmap!(
+        ax2, lons, lats, temp_surf;
+        colormap = :thermal,
+        colorrange = _field_colorrange(temp_surf),
+        nan_color = :transparent
+    )
+    finite_temp = filter(isfinite, vec(temp_surf))
+    if length(finite_temp) >= 2 && minimum(finite_temp) < maximum(finite_temp)
+        contour!(ax2, lons, lats, temp_surf, levels = -2:1:20, color = :white, linewidth = 0.5)
+    end
     Colorbar(fig[1, 4], hm2, label = "°C", height = Relative(0.8))
     focus_on_domain!(ax2, lons, lats; domain_lon, domain_lat)
 
@@ -166,9 +191,14 @@ function plot_multi_panel_dashboard(
     ax3 = Axis(fig[2, 1], title = "Vertical Eddy Diffusivity κ_v (log10, m²/s)",
                xlabel = "Longitude (°E)", ylabel = "Latitude (°N)", aspect = DataAspect())
     diff_surf = Float64.(hydro.diffusion[:, :, k_surf])
-    has_bathy && mask_bathy!(diff_surf, bathy, k_surf)
-    diff_log = log10.(clamp.(diff_surf, 1e-6, 1e-2))
-    hm3 = heatmap!(ax3, lons, lats, diff_log, colormap = :turbid, nan_color = :transparent)
+    has_bathy && mask_bathy!(diff_surf, bathy, k_surf; z_val = depths[k_surf])
+    diff_log = log10.(ifelse.(diff_surf .> 0.0, diff_surf, NaN))
+    hm3 = heatmap!(
+        ax3, lons, lats, diff_log;
+        colormap = :turbid,
+        colorrange = _field_colorrange(diff_log),
+        nan_color = :transparent
+    )
     Colorbar(fig[2, 2], hm3, label = "log10(κ_v)", height = Relative(0.8))
     focus_on_domain!(ax3, lons, lats; domain_lon, domain_lat)
 
@@ -176,8 +206,13 @@ function plot_multi_panel_dashboard(
     ax4 = Axis(fig[2, 3], title = "Buoyancy Frequency N² (10⁻⁴ s⁻²)",
                xlabel = "Longitude (°E)", ylabel = "Latitude (°N)", aspect = DataAspect())
     strat_surf = Float64.(hydro.stratification[:, :, k_surf] .* 10000.0)
-    has_bathy && mask_bathy!(strat_surf, bathy, k_surf)
-    hm4 = heatmap!(ax4, lons, lats, strat_surf, colormap = :ice, nan_color = :transparent)
+    has_bathy && mask_bathy!(strat_surf, bathy, k_surf; z_val = depths[k_surf])
+    hm4 = heatmap!(
+        ax4, lons, lats, strat_surf;
+        colormap = :ice,
+        colorrange = _field_colorrange(strat_surf),
+        nan_color = :transparent
+    )
     Colorbar(fig[2, 4], hm4, label = "10⁻⁴ s⁻²", height = Relative(0.8))
     focus_on_domain!(ax4, lons, lats; domain_lon, domain_lat)
 
@@ -214,8 +249,9 @@ function plot_multi_panel_dashboard(
             :instar1 => :green, :dead => :red, :settled => :purple
         )
         for p in 1:n_p
-            if !isnothing(trajectories.alive) && !trajectories.alive[p]
-                continue
+            if hasproperty(trajectories, :alive) && !isnothing(trajectories.alive)
+                is_alive = ndims(trajectories.alive) == 1 ? trajectories.alive[p] : trajectories.alive[p, end]
+                is_alive || continue
             end
             stage_final = trajectories.stages[p, end]
             col = get(stage_colors, stage_final, :gray)
@@ -230,20 +266,36 @@ function plot_multi_panel_dashboard(
     else
         # Fallback: Connectivity matrix if provided
         if !isnothing(connectivity)
-            ax6 = Axis(fig[3, 3], title = "Regional Connectivity P_ij",
-                       xlabel = "Destination Stratum", ylabel = "Source Stratum")
-            hm6 = heatmap!(ax6, connectivity.source_labels, connectivity.dest_labels,
+            src_labels = string.(connectivity.source_labels)
+            dst_labels = string.(connectivity.dest_labels)
+            ax6 = Axis(
+                fig[3, 3],
+                title = "Regional Connectivity P_ij",
+                xlabel = "Destination Stratum",
+                ylabel = "Source Stratum",
+                xticks = (1:length(src_labels), src_labels),
+                yticks = (1:length(dst_labels), dst_labels)
+            )
+            hm6 = heatmap!(ax6, 1:length(src_labels), 1:length(dst_labels),
                           connectivity.matrix, colormap = :blues)
             Colorbar(fig[3, 4], hm6, label = "P_ij")
         else
             ax6 = Axis(fig[3, 3], title = "Surface Salinity (PSU)")
             sal_surf = Float64.(field_or_nan(hydro, :salinity)[:, :, k_surf])
-            has_bathy && mask_bathy!(sal_surf, bathy, k_surf)
-            hm6 = heatmap!(ax6, lons, lats, sal_surf, colormap = :haline, nan_color = :transparent)
+            has_bathy && mask_bathy!(sal_surf, bathy, k_surf; z_val = depths[k_surf])
+            hm6 = heatmap!(
+                ax6, lons, lats, sal_surf;
+                colormap = :haline,
+                colorrange = _field_colorrange(sal_surf),
+                nan_color = :transparent
+            )
             Colorbar(fig[3, 4], hm6, label = "PSU", height = Relative(0.8))
+            focus_on_domain!(ax6, lons, lats; domain_lon, domain_lat)
         end
     end
-    focus_on_domain!(ax6, lons, lats; domain_lon, domain_lat)
+    if !isnothing(trajectories)
+        focus_on_domain!(ax6, lons, lats; domain_lon, domain_lat)
+    end
 
     if !isnothing(output_path)
         mkpath(dirname(output_path))

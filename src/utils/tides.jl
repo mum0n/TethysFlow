@@ -25,7 +25,7 @@ as read from a TPXO9-Atlas or FES2014 solution.
 
 The reconstruction convention is the standard TPXO/OTIS one, in which a complex amplitude
 `A = A_re + i*A_im` at angular frequency `w` represents the real signal
-`A(t) = A_re*cos(w*t) + A_im*sin(w*t)`. Signs therefore matter: reading only the amplitudes and
+`A(t) = A_re*cos(w*t) - A_im*sin(w*t)`. Signs therefore matter: reading only the amplitudes and
 discarding the phases would destroy the tidal ellipse.
 """
 struct TidalHarmonics
@@ -56,8 +56,8 @@ function tidal_velocity(h::TidalHarmonics, i::Int, j::Int, t::Real)
     for k in eachindex(h.constituents)
         c = cos(h.omega[k] * t)
         s = sin(h.omega[k] * t)
-        u += h.uRe[k, j, i] * c + h.uIm[k, j, i] * s
-        v += h.vRe[k, j, i] * c + h.vIm[k, j, i] * s
+        u += h.uRe[k, j, i] * c - h.uIm[k, j, i] * s
+        v += h.vRe[k, j, i] * c - h.vIm[k, j, i] * s
     end
     return (u, v)
 end
@@ -77,9 +77,8 @@ Supports the variable naming used by both atlases: `cnc` (constituent names), `l
 `lon_v`/`lat_v`, `uRe`/`uIm`, `vRe`/`vIm`, and `omega`. FES2014 uses the same names; where a
 file omits `omega` the astronomical frequencies from [`get_tidal_frequency`](@ref) are used.
 
-A missing file is an **error**, not a fallback. Silently substituting a different solution would
-leave `resolved_config.toml` recording a tidal source the run never read, which is the same class
-of lie as a silent CPU fallback: the provenance file has to be able to say what was actually used.
+Missing files raise an error; no fallback substitution is performed so `resolved_config.toml`
+and data provenance remain consistent with the tidal input read.
 
 # Examples
 ```julia
@@ -124,14 +123,13 @@ function read_tidal_harmonics(
         end
 
         # u/v live on their own (Arakawa C) grids, so each has its own axes.
-        lon_u = collect(Float64, ds["lon_u"][:])
+        lon_u = map(x -> x > 180.0 ? x - 360.0 : x, collect(Float64, ds["lon_u"][:]))
         lat_u = collect(Float64, ds["lat_u"][:])
-        lon_v = collect(Float64, ds["lon_v"][:])
+        lon_v = map(x -> x > 180.0 ? x - 360.0 : x, collect(Float64, ds["lon_v"][:]))
         lat_v = collect(Float64, ds["lat_v"][:])
 
         # Restrict to the requested box on the *u* grid, then reuse that index set for v where
-        # the axes agree. If they differ the v arrays are interpolated onto the u points by
-        # nearest index, which is adequate for a boundary series on a ~2.5 km grid.
+        # the axes agree; otherwise map each target coordinate to its nearest v-grid index.
         iu = isnothing(lon_range) ? collect(eachindex(lon_u)) :
              findall(x -> lon_range[1] <= x <= lon_range[2], lon_u)
         ju = isnothing(lat_range) ? collect(eachindex(lat_u)) :
@@ -151,10 +149,17 @@ function read_tidal_harmonics(
         lon = lon_u[iu]
         lat = lat_u[ju]
 
+        same_v_grid = length(lon_v) == length(lon_u) &&
+                      length(lat_v) == length(lat_u) &&
+                      all(isapprox.(lon_u, lon_v; atol = 1e-4)) &&
+                      all(isapprox.(lat_u, lat_v; atol = 1e-4))
+        iv = same_v_grid ? iu : [argmin(abs.(lon_v .- x)) for x in lon]
+        jv = same_v_grid ? ju : [argmin(abs.(lat_v .- y)) for y in lat]
+
         uRe = _subset_harmonics(ds["uRe"], idx, iu, ju)
         uIm = _subset_harmonics(ds["uIm"], idx, iu, ju)
-        vRe = _subset_harmonics(ds["vRe"], idx, iu, ju)
-        vIm = _subset_harmonics(ds["vIm"], idx, iu, ju)
+        vRe = _subset_harmonics(ds["vRe"], idx, iv, jv)
+        vIm = _subset_harmonics(ds["vIm"], idx, iv, jv)
 
         omega = if haskey(ds, "omega")
             collect(Float64, ds["omega"][:])[idx]
@@ -267,11 +272,11 @@ constituents in quadrature. Useful for sanity-checking that a region looks physi
 before trusting a run: the Bay of Fundy is the standard check, where M2 exceeds 1 m.
 """
 function tidal_elevation_amplitude(h::TidalElevationHarmonics, i::Int, j::Int)
-    a = 0.0
+    a2 = 0.0
     for k in eachindex(h.constituents)
-        a += hypot(h.hRe[k, j, i], h.hIm[k, j, i])
+        a2 += h.hRe[k, j, i]^2 + h.hIm[k, j, i]^2
     end
-    return a
+    return sqrt(a2)
 end
 
 """
@@ -313,9 +318,8 @@ end
 Read elevation harmonic constants for `constituents` from an extracted TPXO9-Atlas (or FES)
 archive, restricted to `lon_range`/`lat_range` when given.
 
-The archive is opened one file at a time, because it ships a separate NetCDF per constituent.
-A constituent with no file is an **error**, not a silent zero: a tidal model that quietly
-omits S2 has no spring–neap cycle, and would look stable while being wrong.
+The archive is opened one file at a time because it ships a separate NetCDF per constituent.
+Missing constituent files raise an error; no zero-amplitude substitution is performed.
 
 The result is sorted to ascending longitude and latitude, because atlas files store latitude
 descending while everything else in this package indexes ascending coordinates. Reading the
@@ -346,9 +350,10 @@ function read_tidal_elevation_harmonics(
     want = collect(constituents)
     isempty(want) && error("No tidal constituents requested.")
 
-    lon = lat = Float64[]
-    hRe = Array{Float64, 3}
-    hIm = Array{Float64, 3}
+    lon = Float64[]
+    lat = Float64[]
+    hRe = zeros(Float64, 0, 0, 0)
+    hIm = zeros(Float64, 0, 0, 0)
     omega = Float64[]
 
     for (a, c) in enumerate(want)
@@ -405,8 +410,8 @@ function read_tidal_elevation_harmonics(
             end
 
             sz = size(ds["hRe"])
-            raw_re = reshape(Float64.(ds["hRe"][:]), sz...)
-            raw_im = reshape(Float64.(ds["hIm"][:]), sz...)
+            raw_re = reshape(ds["hRe"][:], sz...)
+            raw_im = reshape(ds["hIm"][:], sz...)
 
             # The files store amplitudes in MILLIMETRES (variable attribute `units`).
             # Reading them as metres inflates every tidal elevation by 1000x.
@@ -417,8 +422,8 @@ function read_tidal_elevation_harmonics(
             for b in eachindex(ju), cix in eachindex(iu)
                 vre = raw_re[iu[cix], ju[b]]
                 vim = raw_im[iu[cix], ju[b]]
-                hRe[a, b, cix] = ismissing(vre) ? 0.0 : vre * scale
-                hIm[a, b, cix] = ismissing(vim) ? 0.0 : vim * scale
+                hRe[a, b, cix] = ismissing(vre) ? 0.0 : Float64(vre) * scale
+                hIm[a, b, cix] = ismissing(vim) ? 0.0 : Float64(vim) * scale
             end
 
             # TPXO carries omega in a `con`-length variable only in the combined atlas file;
@@ -498,7 +503,8 @@ Reconstruct the tidal velocity (m s⁻¹) at grid point `(i, j)` — `(lon[i], l
 
 This is the quantity the open-boundary forcing needs: evaluated on the boundary itself, the
 component normal to that boundary drives the Flather/Chapman condition. The imaginary part is
-subtracted, per the convention documented on [`TidalVelocityHarmonics`](@ref).
+added (`uRe*cos(w*t) + uIm*sin(w*t)`), matching `A*cos(w*t - g)` with `uRe = A*cos(g)` and
+`uIm = A*sin(g)`.
 """
 function tidal_velocity_at(h::TidalVelocityHarmonics, i::Int, j::Int, t::Real)
     u = 0.0
@@ -516,8 +522,8 @@ end
     tidal_velocity_speed(h::TidalVelocityHarmonics, i::Int, j::Int) -> Float64
 
 Speed amplitude (m s⁻¹) at a point: the constituent speeds added in quadrature, which bounds the
-speed at every phase. A useful physical sanity check — the Scotian Shelf peaks near 1 m s⁻¹
-offshore and far higher inside the Bay of Fundy.
+speed at every phase. On the Scotian Shelf, peak speeds are near 1 m s⁻¹ offshore and higher in
+the Bay of Fundy.
 """
 function tidal_velocity_speed(h::TidalVelocityHarmonics, i::Int, j::Int)
     s = 0.0
@@ -540,14 +546,21 @@ them, so boundary extraction must snap to water first. This is a nearest-neighbo
 a square of increasing radius, which is adequate at 1/8 degree; it is not an interpolator.
 """
 function nearest_water(h::TidalVelocityHarmonics, i::Int, j::Int)
-    isfinite(h.uRe[1, j, i]) && return (i, j)
-    nlon, nlat = size(h.uRe, 3), size(h.uRe, 2)
+    ncon, nlat, nlon = size(h.uRe)
+    is_wet(ci, cj) = all(
+        k -> isfinite(h.uRe[k, cj, ci]) && isfinite(h.vRe[k, cj, ci]),
+        1:ncon
+    )
+    is_wet(i, j) && return (i, j)
     for r in 1:max(nlon, nlat)
-        for dj in -r:r, di in -r:r
-            (abs(di) != r && abs(dj) != r) && continue   # perimeter only
+        offsets = [
+            (di, dj) for dj in -r:r for di in -r:r if abs(di) == r || abs(dj) == r
+        ]
+        sort!(offsets; by = d -> d[1]^2 + d[2]^2)
+        for (di, dj) in offsets
             ii, jj = i + di, j + dj
             (1 <= ii <= nlon && 1 <= jj <= nlat) || continue
-            isfinite(h.uRe[1, jj, ii]) && return (ii, jj)
+            is_wet(ii, jj) && return (ii, jj)
         end
     end
     error("No water cell found near (lon=$i, lat=$j) in the loaded tidal harmonics.")
@@ -565,9 +578,9 @@ Read global harmonic velocity constants from a TPXO9-Atlas velocity file such as
 `u_tpxo9.v1.nc`, restricted to `lon_range`/`lat_range` when given.
 
 Expects the atlas layout: a `con` axis of constituent numbers, a `cnc` name array, and
-`uRe`/`uIm`/`vRe`/`vIm` on the staggered `lon_u`/`lat_u` and `lon_v`/`lat_v` grids. A constituent
-the file does not contain is an **error**: a tidal model that quietly omits S2 has no
-spring–neap cycle and would look stable while being wrong.
+`uRe`/`uIm`/`vRe`/`vIm` on the staggered `lon_u`/`lat_u` and `lon_v`/`lat_v` grids. Missing
+constituents raise an error rather than defaulting to zero, since omitting a constituent such
+as S2 removes the spring–neap cycle.
 
 A box outside the file's coverage is also an error naming the file's actual range, because the
 openly mirrored archives of this dataset are frequently regional extracts rather than the
@@ -584,7 +597,8 @@ function read_tidal_velocity_harmonics(
     filepath::AbstractString;
     constituents = (:M2, :S2),
     lon_range = nothing,
-    lat_range = nothing
+    lat_range = nothing,
+    t_ref::Union{Nothing, Dates.DateTime} = nothing
 )
     isfile(filepath) || error(
         "Tidal solution file not found: $(filepath).\n" *
@@ -664,10 +678,9 @@ function read_tidal_velocity_harmonics(
         # read rather than element by element -- the full file is 2.3e6 points per constituent
         # and per-element reads would take minutes.
         function gather(name)
-            A = Float64.(ds[name][:, :, :])
-            sl = A[jj, ii, idx]
-            sl = permutedims(sl, (3, 1, 2))   # -> (con, lat, lon)
-            return replace(sl, missing => 0.0)
+            raw_sl = ds[name][jj, ii, idx]
+            sl = permutedims(raw_sl, (3, 1, 2))   # -> (con, lat, lon)
+            return Float64.(replace(sl, missing => 0.0))
         end
 
         # The atlas stores LAND as exactly 0.0, which is indistinguishable from a genuine zero
@@ -687,21 +700,41 @@ function read_tidal_velocity_harmonics(
         up = gather("up") .* (pi / 180)     # degrees GMT -> radians
         vp = gather("vp") .* (pi / 180)
 
-        # A sanity bound is applied to the amplitude. Deep-ocean values are legitimately small
-        # -- see the note on scale below -- but a few cells in the global file exceed 20 m/s,
-        # which is unphysical for a tide and indicates a fill or spike artefact rather than a
-        # current. Clamping them here keeps a single bad cell from dominating a boundary series.
-        ua = clamp.(ua, NaN, 5.0)
-        va = clamp.(va, NaN, 5.0)
+        # Unphysical spikes (> 5.0 m/s) in global TPXO9 shallow cells are masked to NaN
+        # with a warning rather than silently clamped, so nearest_water skips them.
+        n_bad_u = count(x -> isfinite(x) && x > 5.0, ua)
+        n_bad_v = count(x -> isfinite(x) && x > 5.0, va)
+        if n_bad_u > 0 || n_bad_v > 0
+            @warn "Masking $(n_bad_u) u and $(n_bad_v) v tidal velocity cells exceeding 5.0 m/s to NaN."
+            ua = ifelse.(isfinite.(ua) .& (ua .> 5.0), NaN, ua)
+            va = ifelse.(isfinite.(va) .& (va .> 5.0), NaN, va)
+        end
 
         # Standard harmonic reconstruction from amplitude and Greenwich phase lag g:
-        #   u(t) = A * cos(w*t - g)
-        # The complex products URe/UIm are the same information; this form is used because the
-        # sign of the phase is stated rather than inferred.
+        #   u(t) = A * cos(w*t - g) = uRe*cos(w*t) + uIm*sin(w*t)
         uRe = ua .* cos.(up)
-        uIm = ua .* sin.(up)      # so that hRe*cos - hIm*sin == A*cos(w t - g)
+        uIm = ua .* sin.(up)
         vRe = va .* cos.(vp)
         vIm = va .* sin.(vp)
+
+        if !isnothing(t_ref)
+            for (k, con_sym) in enumerate(want)
+                c_key = Symbol(uppercase(String(con_sym)))
+                haskey(_TIDAL_FREQUENCIES, c_key) || continue
+                corr = astronomical_tide_correction(c_key, t_ref)
+                f_k = corr.f
+                c_phi = cos(corr.phase)
+                s_phi = sin(corr.phase)
+                ur = uRe[k, :, :]
+                ui = uIm[k, :, :]
+                vr = vRe[k, :, :]
+                vi = vIm[k, :, :]
+                uRe[k, :, :] .= f_k .* (ur .* c_phi .+ ui .* s_phi)
+                uIm[k, :, :] .= f_k .* (ui .* c_phi .- ur .* s_phi)
+                vRe[k, :, :] .= f_k .* (vr .* c_phi .+ vi .* s_phi)
+                vIm[k, :, :] .= f_k .* (vi .* c_phi .- vr .* s_phi)
+            end
+        end
 
         omega = haskey(ds, "omega") ? Float64.(collect(ds["omega"][:]))[idx] :
                 [get_tidal_frequency(c) for c in want]
@@ -771,9 +804,8 @@ function boundary_tidal_forcing(
     out = Dict{Symbol, Any}()
 
     for edge in edges
-        lon = Float64[]; lat = Float64[]
-        uamp = Array{Float64}(undef, length(omega), 0)
-        vphase = Array{Float64}(undef, length(omega), 0)
+        lon = Float64[]
+        lat = Float64[]
         uamp_k = Vector{Vector{Float64}}()
         uamp_v = Vector{Vector{Float64}}()
         uphase_k = Vector{Vector{Float64}}()
@@ -783,7 +815,8 @@ function boundary_tidal_forcing(
             i = edge === :east ? nlon : 1
             for j in 1:stride:nlat
                 (ii, jj) = nearest_water(h, i, j)
-                push!(lon, h.lon[ii]); push!(lat, h.lat[jj])
+                push!(lon, h.lon[ii])
+                push!(lat, h.lat[jj])
                 push!(uamp_k, [hypot(h.uRe[k, jj, ii], h.uIm[k, jj, ii]) for k in eachindex(omega)])
                 push!(uamp_v, [hypot(h.vRe[k, jj, ii], h.vIm[k, jj, ii]) for k in eachindex(omega)])
                 push!(uphase_k, [atan(h.uIm[k, jj, ii], h.uRe[k, jj, ii]) for k in eachindex(omega)])
@@ -793,7 +826,8 @@ function boundary_tidal_forcing(
             j = edge === :north ? nlat : 1
             for i in 1:stride:nlon
                 (ii, jj) = nearest_water(h, i, j)
-                push!(lon, h.lon[ii]); push!(lat, h.lat[jj])
+                push!(lon, h.lon[ii])
+                push!(lat, h.lat[jj])
                 push!(uamp_k, [hypot(h.uRe[k, jj, ii], h.uIm[k, jj, ii]) for k in eachindex(omega)])
                 push!(uamp_v, [hypot(h.vRe[k, jj, ii], h.vIm[k, jj, ii]) for k in eachindex(omega)])
                 push!(uphase_k, [atan(h.uIm[k, jj, ii], h.uRe[k, jj, ii]) for k in eachindex(omega)])
@@ -867,11 +901,9 @@ identically everywhere.
 
 # Lookup
 
-Evaluation uses nearest-neighbour indexing on the atlas grid, which is appropriate at 1/8
-degree, and snaps off land with [`nearest_water`](@ref) so a cell over the coast is not
-prescribed a dead-flat zero tide. Positions outside the loaded box return `0.0` rather than
-clamping to the edge, so a box that does not cover the domain shows up as a quiet corner rather
-than a wrong boundary condition.
+Evaluation uses nearest-neighbour indexing on the 1/8-degree atlas grid and snaps coastal cells
+to water via [`nearest_water`](@ref) to avoid zero-tide masks over land. Positions outside the
+loaded domain return `0.0` without edge clamping.
 
 !!! warning "Still a body forcing"
     These are interior forcing terms, not open-boundary conditions. A Flather/Chapman boundary
@@ -946,8 +978,9 @@ and do arithmetic, exactly as `compute_sponge_gamma` does with its scalar corner
 - `x0`, `dx`, `y0`, `dy::Float64`: model-coordinate grid origin and spacing, so a coordinate maps
   to an index by arithmetic instead of by search.
 - `nx`, `ny::Int`: grid dimensions.
-- `uRe`, `uIm`, `vRe`, `vIm`: complex amplitude components, as nested `ntuple`s of `Float64`
-  indexed `[constituent][y][x]`. `ntuple` keeps them `isbits`, which is the whole requirement.
+- `uRe`, `uIm`, `vRe`, `vIm`: flattened `Vector{Float64}` complex amplitude components
+  indexed column-major as `k + N * ((j - 1) + ny * (i - 1))`. `TidalVelocityField`
+  provides a GPU-safe `isbits` wrapper over these arrays.
 - `omega::NTuple{N,Float64}`: angular frequencies.
 
 # Why complex components and not amplitude and phase
@@ -955,7 +988,7 @@ and do arithmetic, exactly as `compute_sponge_gamma` does with its scalar corner
 Interpolating the real and imaginary parts separately avoids the phase wrapping that makes
 `A*cos(w t - g)` interpolation unstable near `g = +/-pi`, and it is the representation the atlas
 itself stores, so no polar conversion is needed on the host either. The reconstruction
-`Re*cos(w t) - Im*sin(w t)` is the one documented on [`TidalVelocityHarmonics`](@ref).
+`Re*cos(w t) + Im*sin(w t)` matches `A*cos(w t - g)` for `TidalVelocityHarmonics`.
 
 The grid is deliberately coarse. Its points span the model domain, are sampled from the
 geographic atlas on the host, and are kept few enough that the coefficient object fits in a GPU
@@ -986,10 +1019,10 @@ Adapt.adapt_structure(to, f::TidalVelocityField) = TidalVelocityField(Adapt.adap
     fx = (x - g.x0) / g.dx
     fy = (y - g.y0) / g.dy
     (fx < 0 || fy < 0 || fx > g.nx - 1 || fy > g.ny - 1) && return 0.0
-    i = clamp(floor(Int, fx) + 1, 1, g.nx - 1)
-    j = clamp(floor(Int, fy) + 1, 1, g.ny - 1)
-    tx = fx - floor(fx)
-    ty = fy - floor(fy)
+    i = min(g.nx - 1, max(1, floor(Int, fx) + 1))
+    j = min(g.ny - 1, max(1, floor(Int, fy) + 1))
+    tx = fx - (i - 1)
+    ty = fy - (j - 1)
     a = (1 - tx) * (1 - ty)
     b = tx * (1 - ty)
     c = (1 - tx) * ty
@@ -1042,12 +1075,13 @@ function TidalCoefficientGrid(
     nx::Int = 12,
     ny::Int = 8
 )
+    nx >= 2 && ny >= 2 || throw(ArgumentError("TidalCoefficientGrid requires nx >= 2 and ny >= 2, got ($nx, $ny)."))
     N = length(h.omega)
     x0, y0 = Float64(x_range[1]), Float64(y_range[1])
-    dx = (x_range[2] - x_range[1]) / max(1, nx - 1)
-    dy = (y_range[2] - y_range[1]) / max(1, ny - 1)
+    dx = (x_range[2] - x_range[1]) / (nx - 1)
+    dy = (y_range[2] - y_range[1]) / (ny - 1)
 
-    # Flat layout, indexed k + N*(j-1) + N*nx*(i-1).
+    # Flat layout, indexed k + N*(j-1) + N*ny*(i-1).
     sre = zeros(Float64, N, ny, nx)
     sim = zeros(Float64, N, ny, nx)
     svre = zeros(Float64, N, ny, nx)
@@ -1057,7 +1091,14 @@ function TidalCoefficientGrid(
         y = y0 + (j - 1) * dy
         lon, lat = projection !== nothing && is_planar(projection) ?
             project_inverse(projection, x, y) : (x, y)
-        ia = argmin(abs.(h.lon .- lon))
+        lon_wrapped = if minimum(h.lon) >= 0.0 && lon < 0.0
+            mod(lon, 360.0)
+        elseif maximum(h.lon) <= 180.0 && lon > 180.0
+            mod(lon + 180.0, 360.0) - 180.0
+        else
+            lon
+        end
+        ia = argmin(abs.(h.lon .- lon_wrapped))
         ja = argmin(abs.(h.lat .- lat))
         (ib, jb) = nearest_water(h, ia, ja)
         for k in 1:N
@@ -1107,9 +1148,9 @@ function tidal_forcing_coefficients(g::TidalCoefficientGrid{N, NX, NY}) where {N
         fx = (x - g.x0) / g.dx
         fy = (y - g.y0) / g.dy
         (fx < 0 || fy < 0 || fx > NX - 1 || fy > NY - 1) && return (0, 0, 0.0, 0.0)
-        i = clamp(floor(Int, fx) + 1, 1, NX - 1)
-        j = clamp(floor(Int, fy) + 1, 1, NY - 1)
-        return (i, j, fx - floor(fx), fy - floor(fy))
+        i = min(NX - 1, max(1, floor(Int, fx) + 1))
+        j = min(NY - 1, max(1, floor(Int, fy) + 1))
+        return (i, j, fx - (i - 1), fy - (j - 1))
     end
 
     # Bilinear weight product, computed once per corner.
@@ -1172,22 +1213,6 @@ Contains no allocations, searches, or non-isbits captures on the evaluation path
 compiling natively into GPU free-surface kernels. Coordinates outside the grid return `0.0`.
 """
 function tidal_velocity_coefficients(g::TidalCoefficientGrid{N, NX, NY}) where {N, NX, NY}
-    @inline at(A, k, i, j) = @inbounds A[k + N * ((j - 1) + g.ny * (i - 1))]
-
-    @inline function locate(x, y)
-        fx = (x - g.x0) / g.dx
-        fy = (y - g.y0) / g.dy
-        (fx < 0 || fy < 0 || fx > NX - 1 || fy > NY - 1) && return (0, 0, 0.0, 0.0)
-        i = clamp(floor(Int, fx) + 1, 1, NX - 1)
-        j = clamp(floor(Int, fy) + 1, 1, NY - 1)
-        return (i, j, fx - floor(fx), fy - floor(fy))
-    end
-
-    @inline w00(tx, ty) = (1 - tx) * (1 - ty)
-    @inline w10(tx, ty) = tx * (1 - ty)
-    @inline w01(tx, ty) = (1 - tx) * ty
-    @inline w11(tx, ty) = tx * ty
-
     u_vel = TidalVelocityField(g, true)
     v_vel = TidalVelocityField(g, false)
 
@@ -1212,23 +1237,117 @@ specified tidal constituent.
   Surges, Tsunamis and Mean Sea-Level Changes*. Cambridge University Press.
   DOI: 10.1017/CBO9781139235778
 """
+const _TIDAL_FREQUENCIES = Dict{Symbol, Float64}(
+    :M2  => 1.4051890250864352e-4,
+    :S2  => 1.454441043328608e-4,
+    :N2  => 1.3787969948655484e-4,
+    :K2  => 1.4584231720055495e-4,
+    :K1  => 7.292115860027748e-5,
+    :O1  => 6.759774390836604e-5,
+    :P1  => 7.252294573258331e-5,
+    :Q1  => 6.495854088627735e-5,
+    :M4  => 2.0 * 1.4051890250864352e-4,
+    :MS4 => 1.4051890250864352e-4 + 1.454441043328608e-4,
+    :MF  => 5.323414691911442e-6,
+    :MM  => 2.639203022088692e-6,
+)
+
 function get_tidal_frequency(constituent::Symbol)
-    if constituent == :M2
-        return 1.405189e-4
-    elseif constituent == :S2
-        return 1.454441e-4
-    elseif constituent == :N2
-        return 1.378797e-4
-    elseif constituent == :K1
-        return 7.292116e-5
-    elseif constituent == :O1
-        return 6.759774e-5
-    else
-        error(
-            "Unknown tidal constituent '$(constituent)'. " *
-            "Supported: :M2, :S2, :N2, :K1, :O1"
-        )
+    c = Symbol(uppercase(String(constituent)))
+    haskey(_TIDAL_FREQUENCIES, c) && return _TIDAL_FREQUENCIES[c]
+    supported = join(sort!(collect(keys(_TIDAL_FREQUENCIES))), ", ")
+    error("Unknown tidal constituent '$(constituent)'. Supported: $(supported)")
+end
+
+"""
+    astronomical_tide_correction(constituent::Symbol, t_ref::Dates.DateTime)
+        -> NamedTuple{(:f, :u, :v0, :phase), NTuple{4, Float64}}
+
+Compute the equilibrium Greenwich phase argument ``V_0`` and lunar nodal modulation
+``(f, u)`` for a tidal constituent at UTC reference instant `t_ref` using the
+Schureman (1958) / Foreman (1977) polynomial ephemeris relative to J2000.0.
+
+# Inputs
+- `constituent::Symbol`: Constituent name (case-insensitive, e.g., `:M2`, `:S2`, `:N2`,
+  `:K2`, `:K1`, `:O1`, `:P1`, `:Q1`, `:M4`, `:MS4`, `:MF`, `:MM`).
+- `t_ref::Dates.DateTime`: UTC reference timestamp.
+
+# Outputs
+- `NamedTuple` with nodal amplitude factor `f`, nodal phase correction `u` (rad),
+  equilibrium phase `v0` (rad), and combined astronomical argument `phase = mod(v0 + u, 2pi)` (rad).
+
+# References
+- Schureman, P. (1958). *Manual of Harmonic Analysis and Prediction of Tides*. US Coast
+  and Geodetic Survey Special Publication 98.
+- Foreman, M. G. G. (1977). *Manual for Tidal Heights Analysis and Prediction*. Pacific
+  Marine Science Report 77-10, Institute of Ocean Sciences, Patricia Bay.
+"""
+function astronomical_tide_correction(constituent::Symbol, t_ref::Dates.DateTime)
+    c = Symbol(uppercase(String(constituent)))
+    haskey(_TIDAL_FREQUENCIES, c) || error(
+        "Unknown tidal constituent '$(constituent)' for astronomical tide correction."
+    )
+    # Julian days since J2000.0 (2000-01-01T12:00:00Z) and Julian centuries T.
+    d = Dates.value(Dates.Millisecond(t_ref - Dates.DateTime(2000, 1, 1, 12, 0, 0))) / 86_400_000.0
+    T = d / 36_525.0
+
+    # Fundamental astronomical longitudes (deg) and Greenwich lunar time tau.
+    s = mod(218.3164477 + 481_267.88123421 * T, 360.0)
+    h = mod(280.46646 + 36_000.76983 * T, 360.0)
+    p = mod(83.3532465 + 4_069.0137287 * T, 360.0)
+    N = mod(125.04452 - 1_934.136261 * T, 360.0)
+    ut_hours = Dates.hour(t_ref) + Dates.minute(t_ref) / 60.0 +
+               (Dates.second(t_ref) + Dates.millisecond(t_ref) / 1000.0) / 3600.0
+    tau = mod(15.0 * ut_hours + 180.0 + h - s, 360.0)
+
+    n1 = N
+    n2 = 2.0 * N
+    n3 = 3.0 * N
+
+    f_m2 = 1.0004 - 0.0373 * cosd(n1) + 0.0002 * cosd(n2)
+    u_m2 = -2.14 * sind(n1)
+    f_o1 = 1.0089 + 0.1871 * cosd(n1) - 0.0147 * cosd(n2) + 0.0014 * cosd(n3)
+    u_o1 = 10.80 * sind(n1) - 1.34 * sind(n2) + 0.19 * sind(n3)
+
+    v0_deg, f_val, u_deg = if c === :M2
+        (2.0 * tau, f_m2, u_m2)
+    elseif c === :S2
+        (2.0 * tau + 2.0 * s - 2.0 * h, 1.0, 0.0)
+    elseif c === :N2
+        (2.0 * tau - s + p, f_m2, u_m2)
+    elseif c === :K2
+        (2.0 * tau + 2.0 * s,
+         1.0241 + 0.2863 * cosd(n1) + 0.0083 * cosd(n2) - 0.0015 * cosd(n3),
+         -17.74 * sind(n1) + 0.68 * sind(n2) - 0.04 * sind(n3))
+    elseif c === :K1
+        (tau + s - 90.0,
+         1.0060 + 0.1150 * cosd(n1) - 0.0088 * cosd(n2) + 0.0006 * cosd(n3),
+         -8.86 * sind(n1) + 0.68 * sind(n2) - 0.07 * sind(n3))
+    elseif c === :O1
+        (tau - s + 90.0, f_o1, u_o1)
+    elseif c === :P1
+        (tau + s - 2.0 * h + 90.0, 1.0, 0.0)
+    elseif c === :Q1
+        (tau - 2.0 * s + p + 90.0, f_o1, u_o1)
+    elseif c === :M4
+        (4.0 * tau, f_m2^2, 2.0 * u_m2)
+    elseif c === :MS4
+        (4.0 * tau + 2.0 * s - 2.0 * h, f_m2, u_m2)
+    elseif c === :MF
+        (2.0 * s,
+         1.0429 + 0.4135 * cosd(n1) - 0.0040 * cosd(n2),
+         -23.74 * sind(n1) + 2.68 * sind(n2) - 0.38 * sind(n3))
+    elseif c === :MM
+        (s - p, 1.0000 - 0.1300 * cosd(n1) + 0.0013 * cosd(n2), 0.0)
     end
+
+    v0_wrapped = mod(v0_deg, 360.0)
+    return (
+        f = Float64(f_val),
+        u = Float64(deg2rad(u_deg)),
+        v0 = Float64(deg2rad(v0_wrapped)),
+        phase = Float64(deg2rad(mod(v0_wrapped + u_deg, 360.0))),
+    )
 end
 
 
@@ -1318,13 +1437,22 @@ function simpson_hunter_parameter(
     u_tidal_amplitude::Real;
     u_wind_speed::Real = 0.0,
     cd::Real = 2.5e-3,
+    wind_weight::Real = 1.0e-5,
     buoyancy_flux::Union{Nothing, Real} = nothing
 )
-    h = max(1.0, abs(Float64(water_depth)))
-    u_tide = max(1e-3, abs(Float64(u_tidal_amplitude)))
-    u_wind = max(0.0, abs(Float64(u_wind_speed)))
-    # Energy dissipation: ε ~ ρ * (U_tide³ + 0.05 * U_wind³)
-    dissipation_u3 = u_tide^3 + 0.05 * u_wind^3
+    h = Float64(water_depth)
+    u_tide = Float64(u_tidal_amplitude)
+    u_wind = Float64(u_wind_speed)
+    ww = Float64(wind_weight)
+    h > 0.0 || throw(ArgumentError("water_depth must be positive, got $(water_depth)"))
+    u_tide > 0.0 || throw(ArgumentError(
+        "u_tidal_amplitude must be positive, got $(u_tidal_amplitude)"))
+    u_wind >= 0.0 || throw(ArgumentError(
+        "u_wind_speed must be non-negative, got $(u_wind_speed)"))
+    ww >= 0.0 || throw(ArgumentError(
+        "wind_weight must be non-negative, got $(wind_weight)"))
+    # Wind mixing power scales as (rho_a * C_da / (rho_w * C_db))^(3/2) ~ 1e-5 relative to U_tide^3.
+    dissipation_u3 = u_tide^3 + ww * u_wind^3
     if !isnothing(buoyancy_flux) && buoyancy_flux > 0.0
         return Float64(log10(buoyancy_flux * h / (cd * dissipation_u3)))
     else

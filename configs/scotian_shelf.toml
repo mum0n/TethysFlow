@@ -6,7 +6,7 @@
 # Open-Meteo ERA5 surface wind forcing, TPXO9 tidal harmonics, and Copernicus
 # Marine GLORYS12V1 boundary relaxation.
 #
-#   julia --project=. TethysFlowRun.jl --config=configs/scotian_shelf.toml --all
+#   julia --project=. TethysFlowRun.jl --config=configs/scotian_shelf.toml -output_dir=..\lakehouse\TethysFlow\scotian_shelf\ --all
 # =============================================================================
 
 [domain]
@@ -73,7 +73,7 @@ smoothing_passes = 10           # Round shelf-break steps before GridFittedBotto
 bathy_source = "nwa_bathymetry" # Northwest Atlantic high-resolution bathymetry
 coastline_source = "natural_earth_10m" # High-resolution coastline vector
 wind_source = "open_meteo"    # Hourly surface wind stress from ERA5 reanalysis
-wind_time_iso = "2020-06-01T00:00:00Z" # Epoch for wind stress forcing
+wind_time_iso = "2019-12-01T00:00:00Z" # Epoch for wind stress forcing (31-day Dec pre-spinup before Jan 2020)
 hydrography_source = "glorys12v1" # 3D ocean state: Copernicus Marine GLORYS12V1
 hydrography_month = 0         # Month index (0 = dynamic seasonal climatology)
 
@@ -90,7 +90,7 @@ ocean_boundary_source = "glorys12v1" # Target tracer and velocity state from GLO
 # The lateral relaxation band is [domain] buffer_km wide and is measured inward
 # from each active model edge; the data envelope above is separate from this width.
 sponge_timescale_seconds = 3600.0 # Robust 1-hour sponge relaxation timescale
-active_boundaries = ["east", "south"] # Open edges carrying Nova Scotia Shelf inflow
+active_boundaries = ["east", "west", "south", "north"] # Open all ocean edges (including west Gulf of Maine outflow)
 # GLORYS input must cover the full rotated model footprint; the old 40-48.5°N
 # cached cutout left its northern and southern corners outside the data domain.
 embedding_lon_min = -71.0
@@ -135,9 +135,8 @@ s2_v_amp = 0.0                  # Unused with tpxo9 source
 [hydrodynamics]
 # Numerical solver controls and adaptive stepping
 #
-# The time step ceiling of 225.0 s evenly divides both the 900 s progress cadence (4 steps)
-# and the 1800 s field-output cadence (8 steps), preventing periodic step truncation.
-# At dt = 225 s and H = 400 m (c = 62.6 m/s), wave CFL is c*(dt/45)/dx = 0.157 < 0.20.
+# With max_dt_seconds = 360.0 and H = 400 m (c = 62.6 m/s), wave CFL is controlled by
+# target_wave_cfl = 0.35 (substeps = 45).
 #
 # `target_cfl` is NOT the advective Courant number, and treating it as one is why it
 # looks mis-set. The reported "CFL" is max(advective, 0.5 * drag), and the drag term
@@ -151,6 +150,7 @@ s2_v_amp = 0.0                  # Unused with tpxo9 source
 # The quadratic seabed friction coefficient. It is applied to the model as a `BulkDrag`
 # bottom boundary condition on the sea floor, and it is the drag the step controller
 # protects, so the two are read from this one number.
+turbulence_closure = "nemotke"
 cd_drag = 2.5e-3
 horizontal_viscosity = 1000.0    # m^2/s; damp grid-scale near-bottom shear over the shelf break
 horizontal_diffusivity = 200.0   # m^2/s; tracer damping to match
@@ -160,18 +160,18 @@ horizontal_diffusivity = 200.0   # m^2/s; tracer damping to match
 # 2 km is a multi-week compute job and is better launched as a checkpointed run than
 # held in a single session.
 # sim_duration_hours = 168.0      # 7-day integration: two spring/neap cycles
-sim_duration_hours = 13140.0      # 1.5 yr production run
+sim_duration_hours = 12408.0     # 517 days (Dec 1, 2019 -> May 1, 2021)
 sim_dt_seconds = 30.0          # Baseline initial time step in seconds
 min_dt_seconds = 5.0           # Minimum adaptive time step floor (seconds; provides storm surge headroom)
-max_dt_seconds = 360.0         # Maximum adaptive step; exact harmonic of 900s (4 steps) and 1800s (8 steps)
+max_dt_seconds = 360.0         # Maximum adaptive step; exact divisor of 1800s (5 steps)
 adaptive_cfl = true           # Modulate dt according to advective and wave CFL
 target_cfl = 0.45             # Target advective CFL limit
-target_wave_cfl = 0.35        # Target barotropic gravity wave CFL limit
+target_wave_cfl = 0.36        # Target barotropic gravity wave CFL limit (allows exact 360s step with 32 substeps)
 surface_heat_flux = 50.0      # Baseline sensible heat flux (W/m^2)
 sst_damping_coefficient = 40.0 # Haney SST relaxation (W m-2 K-1)
 max_current_speed = 2.0       # Current velocity ceiling in m/s (reduced from 3.0 for stability)
 max_flow_snapshots = 400      # Snapshot memory retention limit
-spinup_hours = 168.0           # 7 day spin-up before the first output is written
+spinup_hours = 744.0           # 31-day Dec 2019 spin-up; first Zarr snapshot = 2020-01-01
 # spinup_hours = 720.0           # 30 day spin-up, for a run that has to reach equilibrium
 allow_analytical_fallback = false # Fail loudly if real inputs unavailable
 hydro_model_file = ""         # Hydrodynamic model checkpoint
@@ -188,8 +188,8 @@ reuse_hydro = false           # Reuse existing flow fields if present
 # There is no separate path setting: a second path for the same store is a second
 # source of truth, and the two disagreeing is a silent data-loss bug.
 output_dir = "../lakehouse/TethysFlow/scotian_shelf" # Target Lakehouse directory
-output_schedule_seconds = 3600.0 # Field snapshot every 1 hour (3600 s)
-progress_schedule_seconds = 900.0 # Progress report every 15 min of simulated time (time-based, so the cadence does not drift as Δt ramps)
+output_schedule_seconds = 10800.0 # Field snapshot every 3 hours (10800 s)
+progress_schedule_seconds = 3600.0 # Progress report every 1 hour (3600 s; exact 10-step multiple of max_dt_seconds = 360 s)
 max_save_depth = 400.0        # Keep every level (the shelf is 350 m deep) for larval drift
 enable_checkpoint = true      # Enable state checkpointer
 checkpoint_prefix = "scotian_shelf_checkpoint" # Checkpoint prefix
@@ -210,8 +210,15 @@ checkpoint_keep = 3           # number of checkpoints to keep (last written)
 
 # Zarr compression options
 compression_codec = "zstd"    # Blosc compression codec: "zstd", "lz4", "zlib", "snappy"
-compression_level = 7         # Compression level (1-9)
+compression_level = 7         # Compression level (1-9; level 7 with byte-shuffle and 12-bit rounding)
 compression_shuffle = 1       # Blosc shuffle mode: 1 = byte shuffle, 2 = bit shuffle, 0 = none
+
+[visualization]
+animate_hydro = true          # Render animation during --viz / --all
+anim_variable = "temperature" # Animate temperature ("temperature", "speed", "dashboard", etc.)
+anim_depth = "bottom"         # Deepest wet level at each (x, y) ("bottom", "surface", or depth in m)
+anim_format = "mp4"           # Output format: "mp4" or "gif"
+anim_fps = 10                 # Animation frame rate (frames/s)
 
 [runtype]
 # Execution environment and reproducibility

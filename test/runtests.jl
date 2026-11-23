@@ -1,6 +1,4 @@
-# ==============================================================================
-# TethysFlow Comprehensive Test Suite Orchestrator
-# ==============================================================================
+# TethysFlow test suite
 
 import Pkg
 
@@ -50,9 +48,21 @@ const AVAILABLE_SEGMENTS = Dict{Symbol, @NamedTuple{file::String, desc::String}}
         file = "test_sponge.jl",
         desc = "Lateral Sponge Relaxation"
     ),
+    :config => (
+        file = "test_config.jl",
+        desc = "Configuration Loading, Round-Trip & Hydrodynamic Config"
+    ),
+    :assimilation => (
+        file = "test_assimilation.jl",
+        desc = "Data Assimilation, QC & Observation Nudging"
+    ),
     :projection => (
         file = "test_projection.jl",
         desc = "Map Projections, CoordRefSystems Integration, Vector Rotation & Beta Plane"
+    ),
+    :figures => (
+        file = "test_figures.jl",
+        desc = "Hydrodynamic Diagnostics, Bathymetry Masking & Figure Rendering"
     )
 )
 
@@ -82,7 +92,7 @@ end
 
 requested_segments = parse_requested_segments(ARGS)
 
-@testset "TethysFlow Comprehensive Suite" begin
+@testset "TethysFlow" begin
     for seg_key in requested_segments
         info = AVAILABLE_SEGMENTS[seg_key]
         println("\n" * "="^80)

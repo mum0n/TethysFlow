@@ -14,7 +14,6 @@ using Oceananigans.Grids: Face, Center, znode
 using Oceananigans.Architectures: architecture, on_architecture, CPU, GPU
 using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid, GridFittedBottom
 using Tethys
-using Random
 
 """
     build_shelf_grid(;
@@ -84,8 +83,12 @@ function build_shelf_grid(;
             if length(z_faces) != grid_size[3] + 1
                 error("Custom z_faces length $(length(z_faces)) must equal Nz + 1 = $(grid_size[3] + 1)")
             end
-            if !issorted(z_faces)
+            if !all(diff(z_faces) .> 0)
                 error("Custom z_faces must be strictly monotonically increasing.")
+            end
+            if first(z_faces) >= 0.0 || last(z_faces) > 0.0
+                error("Custom z_faces must be negative-downward (first < 0, last <= 0), " *
+                      "got [$(first(z_faces)), $(last(z_faces))].")
             end
         end
         z_faces
@@ -114,23 +117,33 @@ function build_shelf_grid(;
         nothing
     end
 
+    lon_c = lon_center === nothing ? 0.5 * (lon_range[1] + lon_range[2]) : Float64(lon_center)
+    lat_c = lat_center === nothing ? 0.5 * (lat_range[1] + lat_range[2]) : Float64(lat_center)
+    proj_name = lowercase(strip(string(projection)))
     proj_obj = if projection isa AbstractProjection
         projection
     else
+        lat1_val = (proj_name in ("lambert", "lcc") && projection_lat1 == 0.0) ?
+            nothing : Float64(projection_lat1)
+        lat2_val = (proj_name in ("lambert", "lcc") && projection_lat2 == 0.0) ?
+            nothing : Float64(projection_lat2)
         build_projection(
             projection = string(projection),
             zone = Int(projection_zone),
-            lat_1 = projection_lat1 == 0.0 ? nothing : Float64(projection_lat1),
-            lat_2 = projection_lat2 == 0.0 ? nothing : Float64(projection_lat2),
-            lon_center = lon_center === nothing ? (lon_range[1] + lon_range[2]) / 2.0 : Float64(lon_center),
-            lat_center = lat_center === nothing ? (lat_range[1] + lat_range[2]) / 2.0 : Float64(lat_center),
+            lat_1 = lat1_val,
+            lat_2 = lat2_val,
+            lon_center = lon_c,
+            lat_center = lat_c,
             rotation_deg = Float64(rotation_deg),
             extent_x = eff_lx === nothing ? 0.0 : eff_lx,
             extent_y = eff_ly === nothing ? 0.0 : eff_ly
         )
     end
 
-    if !is_planar(proj_obj) && rotation_deg == 0.0
+    if !is_planar(proj_obj)
+        rotation_deg == 0.0 || throw(ArgumentError(
+            "rotation_deg = $(rotation_deg) requires a planar projection, got $(typeof(proj_obj))."
+        ))
         return LatitudeLongitudeGrid(
             arch;
             size = grid_size,
@@ -142,32 +155,23 @@ function build_shelf_grid(;
         )
     end
 
-    # Planar projected or rotated computational frame
-    lx = if eff_lx !== nothing && eff_lx > 0.0
-        eff_lx
-    else
-        c1 = project_forward(proj_obj, lon_range[1], lat_range[1])
-        c2 = project_forward(proj_obj, lon_range[2], lat_range[1])
-        c3 = project_forward(proj_obj, lon_range[2], lat_range[2])
-        c4 = project_forward(proj_obj, lon_range[1], lat_range[2])
-        maximum((c1[1], c2[1], c3[1], c4[1])) - minimum((c1[1], c2[1], c3[1], c4[1]))
-    end
+    # Planar projected or rotated computational frame anchored at projected domain center
+    c1 = project_forward(proj_obj, lon_range[1], lat_range[1])
+    c2 = project_forward(proj_obj, lon_range[2], lat_range[1])
+    c3 = project_forward(proj_obj, lon_range[2], lat_range[2])
+    c4 = project_forward(proj_obj, lon_range[1], lat_range[2])
 
-    ly = if eff_ly !== nothing && eff_ly > 0.0
-        eff_ly
-    else
-        c1 = project_forward(proj_obj, lon_range[1], lat_range[1])
-        c2 = project_forward(proj_obj, lon_range[2], lat_range[1])
-        c3 = project_forward(proj_obj, lon_range[2], lat_range[2])
-        c4 = project_forward(proj_obj, lon_range[1], lat_range[2])
-        maximum((c1[2], c2[2], c3[2], c4[2])) - minimum((c1[2], c2[2], c3[2], c4[2]))
-    end
+    lx = (eff_lx !== nothing && eff_lx > 0.0) ? eff_lx :
+         maximum((c1[1], c2[1], c3[1], c4[1])) - minimum((c1[1], c2[1], c3[1], c4[1]))
+    ly = (eff_ly !== nothing && eff_ly > 0.0) ? eff_ly :
+         maximum((c1[2], c2[2], c3[2], c4[2])) - minimum((c1[2], c2[2], c3[2], c4[2]))
 
+    xc, yc = project_forward(proj_obj, lon_c, lat_c)
     grid = RectilinearGrid(
         arch;
         size = grid_size,
-        x = (-lx / 2.0, lx / 2.0),
-        y = (-ly / 2.0, ly / 2.0),
+        x = (xc - lx / 2.0, xc + lx / 2.0),
+        y = (yc - ly / 2.0, yc + ly / 2.0),
         z = z_specification,
         topology = topology,
         halo = halo
@@ -217,16 +221,27 @@ function load_vertical_grid_csv(filepath::AbstractString)::Vector{Float64}
         error("Vertical grid file $(filepath) is empty or missing data.")
     end
     faces = Float64[]
-    for l in lines[2:end]
-        parts = split(strip(l), ',')
-        if length(parts) >= 3
-            bot_val = parse(Float64, parts[2])
-            top_val = parse(Float64, parts[3])
-            if isempty(faces)
-                push!(faces, bot_val)
-            end
-            push!(faces, top_val)
+    for (row_idx, l) in enumerate(lines[2:end])
+        s = strip(l)
+        isempty(s) && continue
+        parts = split(s, ',')
+        length(parts) >= 3 || error(
+            "Malformed row $(row_idx + 1) in vertical grid file $(filepath): expected >= 3 columns."
+        )
+        bot_val = tryparse(Float64, strip(parts[2]))
+        top_val = tryparse(Float64, strip(parts[3]))
+        (isnothing(bot_val) || isnothing(top_val)) && error(
+            "Failed to parse numeric layer bounds at row $(row_idx + 1) in $(filepath)."
+        )
+        if isempty(faces)
+            push!(faces, bot_val)
+        else
+            abs(bot_val - faces[end]) <= 1e-6 || error(
+                "Non-contiguous layer in $(filepath) at row $(row_idx + 1): " *
+                "bottom $(bot_val) != previous top $(faces[end])."
+            )
         end
+        push!(faces, top_val)
     end
     if !issorted(faces)
         if issorted(faces; rev = true)
@@ -241,6 +256,7 @@ function load_vertical_grid_csv(filepath::AbstractString)::Vector{Float64}
     abs(last(faces)) <= 1e-6 || error(
         "Vertical grid faces from $(filepath) must end at 0.0 m (the surface); got " *
         "$(last(faces)) m.")
+    faces[end] = 0.0
     first(faces) < 0 || error(
         "Vertical grid faces from $(filepath) must be negative below the surface; got " *
         "$(first(faces)) m as the first (deepest) face.")
@@ -250,14 +266,14 @@ end
 """
     build_immersed_grid(
         grid::LatitudeLongitudeGrid,
-        bathymetry::Union{AbstractMatrix, GeoDataset};
+        bathymetry::Union{AbstractMatrix, TethysDataset};
         varname::AbstractString = "elevation"
     )
 
 Wrap a base `LatitudeLongitudeGrid` with an `ImmersedBoundaryGrid` using
 `GridFittedBottom` representing ocean seafloor topography.
 
-`bathymetry` is either the `(Nx, Ny)` topography matrix itself, or a `GeoDataset` it is
+`bathymetry` is either the `(Nx, Ny)` topography matrix itself, or a `TethysDataset` it is
 read from through `Tethys.bathymetry_arrays`, which selects the elevation variable
 and resolves the `(lon, lat)` orientation from the dimensions the dataset declared. A file
 path is deliberately not accepted: which file a source resolves to, and in what format, is
@@ -266,19 +282,31 @@ itself.
 """
 function build_immersed_grid(
     grid,
-    bathymetry::Union{AbstractMatrix, GeoDataset};
+    bathymetry::Union{AbstractMatrix, TethysDataset};
     varname::AbstractString = "elevation"
 )
-    topo_matrix::Matrix{Float64} = if bathymetry isa GeoDataset
-        elev_var = haskey(bathymetry.variables, varname) ? varname :
-                   first(Tethys.variables_like(bathymetry, ["elevation", "altitude", "z", "topo"]))
+    topo_matrix::Matrix{Float64} = if bathymetry isa TethysDataset
+        elev_var = if haskey(bathymetry.variables, varname)
+            varname
+        else
+            cands = Tethys.variables_like(bathymetry, ["elevation", "altitude", "z", "topo"])
+            isempty(cands) && error(
+                "Bathymetry TethysDataset contains neither '$(varname)' nor a recognized " *
+                "elevation variable (elevation, altitude, z, topo)."
+            )
+            first(cands)
+        end
         elev_ga = bathymetry.variables[elev_var]
         perm = Tethys.dim_permutation(elev_ga.dims, :lon, :lat)
-        raw = Array{Float64}(elev_ga.data)
+        raw_any = Array(elev_ga.data)
+        any(ismissing, raw_any) && error("Bathymetry variable '$(elev_var)' contains missing values.")
+        raw = Float64.(raw_any)
         ndims(raw) == 1 ? reshape(raw, :, 1) : permutedims(raw, perm)
     else
+        any(ismissing, bathymetry) && error("Bathymetry matrix contains missing values.")
         Matrix{Float64}(bathymetry)
     end
+    all(isfinite, topo_matrix) || error("Bathymetry matrix contains non-finite (NaN/Inf) values.")
 
     nx, ny, _ = size(grid)
     t_nx, t_ny = size(topo_matrix)
@@ -292,16 +320,20 @@ function build_immersed_grid(
 
     base_g = grid isa ImmersedBoundaryGrid ? grid.underlying_grid : grid
     arch = architecture(grid)
-    z_max = arch isa GPU ? 0.0 : znode(base_g.Nz + 1, base_g, Face())
+    cpu_g = arch isa GPU ? on_architecture(CPU(), base_g) : base_g
+    z_max = znode(cpu_g.Nz + 1, cpu_g, Face())
+    min_topo = minimum(topo_matrix)
+    if min_topo >= 0.0
+        error("Bathymetry matrix has minimum $(min_topo) m (>= 0); expected negative-downward heights.")
+    end
     max_topo = maximum(topo_matrix)
     if max_topo > z_max
         @warn "Maximum bathymetry elevation ($(max_topo) m) exceeds surface " *
               "height ($(z_max) m). Emerged land points present."
     end
 
-    arch = architecture(grid)
     arch_topo = on_architecture(arch, topo_matrix)
-    immersed_grid = ImmersedBoundaryGrid(grid, GridFittedBottom(arch_topo))
+    immersed_grid = ImmersedBoundaryGrid(base_g, GridFittedBottom(arch_topo))
     return immersed_grid
 end
 
@@ -383,42 +415,67 @@ function _fit_bathymetry_to_grid(
     min_water_depth::Real = 10.0,
     max_water_depth::Real = 0.0,
     mask_bay_of_fundy::Bool = false,
-    smoothing_passes::Integer = 4
+    smoothing_passes::Integer = 4,
+    alpha::Real = 0.5
 )
     nx, ny, _ = size(grid)
+    base_g = grid isa ImmersedBoundaryGrid ? grid.underlying_grid : grid
+    base_g isa RectilinearGrid && projection === nothing &&
+        error("_fit_bathymetry_to_grid requires a projection for RectilinearGrid.")
     target_lons, target_lats = _grid_interior_centres(grid; projection = projection)
 
-    regridded_topo = if target_lons isa AbstractMatrix && target_lats isa AbstractMatrix
-        out = Matrix{Float64}(undef, nx, ny)
-        lons_clean = Float64.(collect(lon))
-        lats_clean = Float64.(collect(lat))
-        elev_clean = Array{Float64}(elevation)
-        if size(elev_clean) == (length(lats_clean), length(lons_clean))
-            elev_clean = permutedims(elev_clean, (2, 1))
-        end
-        if !issorted(lons_clean)
-            p = sortperm(lons_clean)
-            lons_clean = lons_clean[p]
-            elev_clean = elev_clean[p, :]
-        end
-        if !issorted(lats_clean)
-            p = sortperm(lats_clean)
-            lats_clean = lats_clean[p]
-            elev_clean = elev_clean[:, p]
-        end
-        itp = Interpolations.interpolate(
-            (lons_clean, lats_clean),
-            elev_clean,
-            Interpolations.Gridded(Interpolations.Linear())
-        )
-        itp_flat = Interpolations.extrapolate(itp, Interpolations.Flat())
-        for j in 1:ny, i in 1:nx
-            out[i, j] = itp_flat(target_lons[i, j], target_lats[i, j])
-        end
-        out
-    else
-        regrid_2d_field(lon, lat, elevation, target_lons, target_lats)
+    # Use Interpolations.Gridded(Linear()) uniformly for both 1D and 2D target centres
+    # to avoid transpose ambiguity on square source grids.
+    out = Matrix{Float64}(undef, nx, ny)
+    lons_clean = Float64.(collect(lon))
+    lats_clean = Float64.(collect(lat))
+    any(ismissing, elevation) && error("Bathymetry elevation contains missing values.")
+    elev_clean = Float64.(Array(elevation))
+    any(isinf, elev_clean) && error("Bathymetry elevation contains Inf values.")
+    any(isfinite, elev_clean) || error("Bathymetry elevation contains only non-finite values.")
+    if any(isnan, elev_clean)
+        n_nan = count(isnan, elev_clean)
+        @info "Bathymetry elevation contains $(n_nan) NaN cells (omitted land/no-data); treating as land (0.0 m)."
+        elev_clean = ifelse.(isnan.(elev_clean), 0.0, elev_clean)
     end
+    if length(lons_clean) != length(lats_clean) &&
+       size(elev_clean) == (length(lats_clean), length(lons_clean))
+        elev_clean = permutedims(elev_clean, (2, 1))
+    end
+    size(elev_clean) == (length(lons_clean), length(lats_clean)) ||
+        throw(DimensionMismatch(
+            "Elevation size $(size(elev_clean)) does not match (length(lon)=$(length(lons_clean)), " *
+            "length(lat)=$(length(lats_clean)))."
+        ))
+    is_2d_targets = target_lons isa AbstractMatrix && target_lats isa AbstractMatrix
+    tlon_min, tlon_max = extrema(target_lons)
+    if tlon_min < 0.0 && minimum(lons_clean) >= 0.0 && maximum(lons_clean) > 180.0
+        lons_clean = mod.(lons_clean .+ 180.0, 360.0) .- 180.0
+    elseif tlon_max > 180.0 && minimum(lons_clean) < 0.0
+        lons_clean = mod.(lons_clean, 360.0)
+    end
+    if !issorted(lons_clean)
+        p = sortperm(lons_clean)
+        lons_clean = lons_clean[p]
+        elev_clean = elev_clean[p, :]
+    end
+    if !issorted(lats_clean)
+        p = sortperm(lats_clean)
+        lats_clean = lats_clean[p]
+        elev_clean = elev_clean[:, p]
+    end
+    itp = Interpolations.interpolate(
+        (lons_clean, lats_clean),
+        elev_clean,
+        Interpolations.Gridded(Interpolations.Linear())
+    )
+    itp_flat = Interpolations.extrapolate(itp, Interpolations.Flat())
+    for j in 1:ny, i in 1:nx
+        tlon = is_2d_targets ? target_lons[i, j] : target_lons[i]
+        tlat = is_2d_targets ? target_lats[i, j] : target_lats[j]
+        out[i, j] = itp_flat(tlon, tlat)
+    end
+    regridded_topo = out
 
     if mask_bay_of_fundy
         n_masked = 0
@@ -439,7 +496,7 @@ function _fit_bathymetry_to_grid(
     conditioned_topo = smooth_bathymetry(
         regridded_topo,
         passes = Int(smoothing_passes),
-        alpha = 0.5,
+        alpha = Float64(alpha),
         h_min = h_floor,
         h_max = h_ceiling
     )
@@ -500,7 +557,9 @@ function build_immersed_grid_from_real_data(
         perm = Tethys.dim_permutation(elev_ga.dims, :lon, :lat)
         lon_c, _ = Tethys.axis(ds, :lon)
         lat_c, _ = Tethys.axis(ds, :lat)
-        raw = Array{Float64}(elev_ga.data)
+        raw_any = Array(elev_ga.data)
+        any(ismissing, raw_any) && error("Bathymetry variable '$(elev_var)' contains missing values.")
+        raw = Float64.(raw_any)
         elev = ndims(raw) == 1 ? reshape(raw, :, 1) : permutedims(raw, perm)
         (elev, lon_c, lat_c)
     else
@@ -526,7 +585,7 @@ function build_immersed_grid_from_real_data(
         smoothing_passes = smoothing_passes
     )
 
-    return build_immersed_grid(grid, conditioned_topo)
+    return build_immersed_grid(base_g, conditioned_topo)
 end
 
 """
@@ -546,14 +605,12 @@ function extract_grid_coordinates(grid; projection = nothing)
               for k in 1:nz]
 
     x_coords = if cpu_g isa RectilinearGrid
-        ix = (cpu_g.Hx + 1):(cpu_g.Hx + cpu_g.Nx)
-        Float64.(_host_copy(cpu_g.xᶜᵃᵃ)[ix])
+        Float64.(cpu_g.xᶜᵃᵃ[1:cpu_g.Nx])
     else
         lons
     end
     y_coords = if cpu_g isa RectilinearGrid
-        iy = (cpu_g.Hy + 1):(cpu_g.Hy + cpu_g.Ny)
-        Float64.(_host_copy(cpu_g.yᵃᶜᵃ)[iy])
+        Float64.(cpu_g.yᵃᶜᵃ[1:cpu_g.Ny])
     else
         lats
     end
@@ -600,5 +657,115 @@ function get_strata_buffered_envelope(
         buffer_km = Float64(buffer_km),
         dlon = dlon,
         dlat = dlat
+    )
+end
+
+# --- Vertical Grid Stretching ---
+
+function _stretched_z_faces(n::Int, depth::Float64, s_in::Real)
+    s = Float64(s_in)
+    s >= 0.0 || throw(ArgumentError("Stretching factor must be non-negative, got $s_in."))
+    depth > 0.0 || throw(ArgumentError("Column thickness must be positive, got $depth."))
+    f = Vector{Float64}(undef, n + 1)
+    if s == 0.0
+        for k in 0:n
+            f[k + 1] = -depth * (1.0 - k / n)
+        end
+    else
+        denom = exp(s) - 1.0
+        for k in 0:n
+            y = 1.0 - k / n
+            f[k + 1] = -depth * ((exp(s * y) - 1.0) / denom)
+        end
+    end
+    f[1] = -depth
+    f[end] = 0.0
+    return f
+end
+
+"""
+    two_segment_z_faces(; z_break, z_min, nz_above, nz_below, scaling_above, scaling_below)
+
+Build a two-segment vertically stretched grid resolving a shallow, biologically active layer
+while still reaching a deep domain floor. Splits the column at `z_break` with `nz_above`
+tanh-stretched levels above and `nz_below` levels below.
+
+# Outputs
+- `Vector{Float64}`: `nz_above + nz_below + 1` face depths, strictly ascending from `z_min` to 0.
+"""
+function two_segment_z_faces(;
+    z_break::Real = -400.0,
+    z_min::Real = -5000.0,
+    nz_above::Int = 24,
+    nz_below::Int = 16,
+    scaling_above::Real = 2.0,
+    scaling_below::Real = 0.0
+)
+    nz_above > 0 || throw(ArgumentError("nz_above must be positive, got $nz_above"))
+    nz_below > 0 || throw(ArgumentError("nz_below must be positive, got $nz_below"))
+    zb = Float64(z_break)
+    zf = Float64(z_min)
+    (zf < zb < 0.0) || throw(ArgumentError(
+        "require z_min < z_break < 0, got z_min=$zf z_break=$zb"
+    ))
+
+    upper = _stretched_z_faces(nz_above, -zb, scaling_above)
+    lower = _stretched_z_faces(nz_below, zb - zf, scaling_below) .+ zb
+    faces = vcat(lower, upper[2:end])
+    faces[1] = zf
+    faces[end] = 0.0
+    issorted(faces) && all(diff(faces) .> 0) || error(
+        "two_segment_z_faces produced non-monotonic or duplicate faces"
+    )
+    return faces
+end
+
+"""
+    stretched_tanh_z_faces(nz::Int = 20, Lz::Real = 5000.0;
+                           scaling::Real = 2.0, csv_path = nothing, strict = true)
+
+Single-segment surface-refined grid: `nz` layers from `-Lz` to 0, finest at the surface,
+or loaded from `csv_path` when supplied.
+"""
+function stretched_tanh_z_faces(
+    nz::Int = 20,
+    Lz::Real = 5000.0;
+    scaling::Real = 2.0,
+    csv_path::Union{Nothing, AbstractString} = nothing,
+    strict::Bool = true
+)
+    nz > 0 || error("nz must be positive, got $nz")
+    if !isnothing(csv_path) && !isempty(csv_path)
+        if isfile(csv_path)
+            f = load_vertical_grid_csv(csv_path)
+            length(f) == nz + 1 && return f
+            msg = "Vertical grid file $(csv_path) has $(length(f)) faces but nz + 1 = $(nz + 1) is required."
+            strict && error(msg)
+            @warn msg " Generating a tanh grid instead."
+        elseif strict
+            error("Vertical grid file $(csv_path) does not exist.")
+        end
+    end
+    return _stretched_z_faces(nz, Float64(Lz), scaling)
+end
+
+"""
+    scotian_shelf_z_faces(; z_min = -5000.0, z_break = -400.0, nz_above = 24, nz_below = 16)
+
+Construct two-segment vertical face depths using default Scotian Shelf parameters.
+"""
+function scotian_shelf_z_faces(;
+    z_min::Real = -5000.0,
+    z_break::Real = -400.0,
+    nz_above::Int = 24,
+    nz_below::Int = 16
+)
+    return two_segment_z_faces(
+        z_break = z_break,
+        z_min = z_min,
+        nz_above = nz_above,
+        nz_below = nz_below,
+        scaling_above = 2.0,
+        scaling_below = 0.0
     )
 end

@@ -44,6 +44,10 @@ const OCEAN_TMP_ANIM = joinpath(@__DIR__, "outputs", "_test_geoceanmodel_anim")
     @test frame.depths == depths
     @test frame.temperature[nx, ny, nz] == val_at_level(nx, nz)
     @test frame.temperature[nx, ny, 1] != frame.temperature[nx, ny, nz]
+    # Direct Zarr store without kappa/eta must load cleanly via extract_hydrodynamic_dataset
+    local z_frame = TethysFlow.extract_hydrodynamic_dataset(d; time_index = 1)
+    @test z_frame.elevation === nothing
+    @test size(z_frame.diffusion) == (nx, ny, nz)
 
     local speed_src = TethysFlow._animation_source(d, :speed, 4)
     local speed_frame = TethysFlow.extract_hydrodynamic_dataset(
@@ -57,4 +61,47 @@ const OCEAN_TMP_ANIM = joinpath(@__DIR__, "outputs", "_test_geoceanmodel_anim")
 
     @test_throws Exception TethysFlow.animate_variable(
         joinpath(OCEAN_TMP_ANIM, "nope.zarr"); output_path = out, frames = 2)
+
+    local dash_out = joinpath(OCEAN_TMP_ANIM, "dashboard.gif")
+    local traj_1d = (
+        lons = [1.5 2.0; 2.5 3.0],
+        lats = [1.5 2.0; 2.5 3.0],
+        times = [0.0, 3600.0],
+        alive = Bool[true, false]
+    )
+    local dash_path = TethysFlow.animate_hydrodynamic_dashboard(
+        d;
+        output_path = dash_out,
+        n_frames = 2,
+        trajectories = traj_1d,
+        domain_lon = (0.5, nx + 0.5),
+        domain_lat = (0.5, ny + 0.5)
+    )
+    @test isfile(dash_path) && filesize(dash_path) > 0
+
+    local field_out = joinpath(OCEAN_TMP_ANIM, "field_auto_domain.gif")
+    local field_path = TethysFlow.animate_hydrodynamic_field(
+        d;
+        variable = :elevation,
+        output_path = field_out,
+        n_frames = 2
+    )
+    @test isfile(field_path) && filesize(field_path) > 0
+
+    local bot_out = joinpath(OCEAN_TMP_ANIM, "bottom_temp.gif")
+    local bot_path = TethysFlow.animate_hydrodynamic_field(
+        d;
+        variable = :temperature,
+        depth = :bottom,
+        output_path = bot_out,
+        n_frames = 2
+    )
+    @test isfile(bot_path) && filesize(bot_path) > 0
+
+    local ss_opts = TethysFlow.configuration_to_options(
+        TethysFlow.load_configuration(joinpath(@__DIR__, "..", "configs", "scotian_shelf.toml"))
+    )
+    @test ss_opts.anim_depth === :bottom
+    @test ss_opts.anim_variable === :temperature
+    @test ss_opts.animate_hydro === true
 end

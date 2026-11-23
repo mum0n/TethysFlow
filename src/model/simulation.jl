@@ -172,10 +172,14 @@ Extract geographical (longitude, latitude, depth in meters) coordinates of an in
 index `loc` (a `CartesianIndex` or index tuple) from the simulation or model grid.
 Uses `extract_grid_coordinates` to retrieve halo-stripped coordinates matching interior fields.
 """
-function velocity_peak_location(sim_or_model, loc)
-    grid = hasproperty(sim_or_model, :model) ? sim_or_model.model.grid :
-           hasproperty(sim_or_model, :grid) ? sim_or_model.grid : sim_or_model
-    lons, lats, depths = extract_grid_coordinates(grid)
+function velocity_peak_location(sim_or_model, loc; coords = nothing)
+    lons, lats, depths = if !isnothing(coords)
+        coords
+    else
+        grid = hasproperty(sim_or_model, :model) ? sim_or_model.model.grid :
+               hasproperty(sim_or_model, :grid) ? sim_or_model.grid : sim_or_model
+        extract_grid_coordinates(grid)
+    end
     t = Tuple(loc)
     k = max(1, min(t[3], length(depths)))
     if lons isa AbstractMatrix && lats isa AbstractMatrix
@@ -248,7 +252,7 @@ in interior cells and the explicit bottom friction / drag Courant limit.
 \\right)
 ```
 ```math
-\\text{CFL}_{\\text{drag}} = C_d |\\boldsymbol{u}_h| \\Delta t
+\\text{CFL}_{\\text{drag}} = \\frac{C_d |\\boldsymbol{u}_h| \\Delta t}{\\Delta z_{\\min}}
 ```
 The composite stability index returned is:
 ```math
@@ -256,19 +260,8 @@ The composite stability index returned is:
 ```
 
 # What the composite number is, in practice
-The two terms are not comparable in size. The drag term is
-\$0.5 \\, C_d |u| \\Delta t / (|v| \\Delta t / \\Delta y) = 0.5 \\, C_d \\Delta y\$, which is
-5.2 at a 4.2 km cell and 2.7 at a 2.2 km one: the drag term is the larger of the two at
-EVERY speed, and the advective Courant number sits an order of magnitude below the
-target while the reported figure tracks the target exactly. So the controller is really
-setting
-
-\$\\Delta t = 0.4 / (C_d |u|_{\\max})\$
-
-and the name "advective CFL" is a misnomer for what the number does. The consequence for
-the configuration is that `target_cfl` is not the knob for advective accuracy -- the
-advective Courant number is already far below it -- and the step size is protected
-against the explicit bottom drag.
+The two terms are not comparable in size. The drag term ratio is
+\$0.5 \\, C_d |u| \\Delta t / (|v| \\Delta t / \\Delta y) \\cdot \\Delta z_{\\min}^{-1} = 0.5 \\, C_d \\Delta y / \\Delta z_{\\min}\$: on a shelf grid with \$\\Delta y = 4.2\\text{ km}\$ and \$\\Delta z_{\\min} = 5\\text{ m}\$, the drag term is the larger of the two at EVERY speed, and the advective Courant number sits below the target while the reported figure tracks the target. The controller protects against explicit quadratic bottom drag on the shallowest active cell.
 
 `cd_drag` must be the coefficient the model actually applies. The model has only a
 quadratic `BulkDrag`, so there is no linear drag term here: a linear coefficient in this
@@ -280,12 +273,39 @@ expression would protect friction the model does not have.
 function compute_advective_cfl(
     model,
     Δt::Real;
-    cd_drag::Real = 2.5e-3
+    cd_drag::Real = 2.5e-3,
+    dx_approx::Union{Nothing, Real} = nothing,
+    dy_approx::Union{Nothing, Real} = nothing,
+    dz_approx::Union{Nothing, Real} = nothing,
+    dz_vec::Union{Nothing, AbstractVector{<:Real}} = nothing
+)
+    cfl, _, _ = _compute_advective_cfl_with_uv(
+        model, Δt;
+        cd_drag = cd_drag,
+        dx_approx = dx_approx,
+        dy_approx = dy_approx,
+        dz_approx = dz_approx,
+        dz_vec = dz_vec
+    )
+    return cfl
+end
+
+function _compute_advective_cfl_with_uv(
+    model,
+    Δt::Real;
+    cd_drag::Real = 2.5e-3,
+    dx_approx::Union{Nothing, Real} = nothing,
+    dy_approx::Union{Nothing, Real} = nothing,
+    dz_approx::Union{Nothing, Real} = nothing,
+    dz_vec::Union{Nothing, AbstractVector{<:Real}} = nothing
 )
     u_max = maximum(abs, interior(model.velocities.u))
     v_max = maximum(abs, interior(model.velocities.v))
     w_int = interior(model.velocities.w)
-    w_max = maximum(abs, w_int)
+    # Single horizontal reduction across all vertical faces (avoids 2*Nz host-synchronizing
+    # 2D GPU reduction kernels and returns both w_max and per-face maxima).
+    w_face_max = collect(Float64, vec(maximum(abs, w_int; dims = (1, 2))))
+    w_max = isempty(w_face_max) ? 0.0 : maximum(w_face_max)
 
     # Estimate horizontal grid spacing (in meters).
     #
@@ -298,14 +318,14 @@ function compute_advective_cfl(
     # died at iteration 0, before a single time step, with an error that named neither the
     # grid nor the metric it came from.
     base_g = model.grid isa ImmersedBoundaryGrid ? model.grid.underlying_grid : model.grid
-    dx_approx = _horizontal_spacing(base_g, :x)
-    dy_approx = _horizontal_spacing(base_g, :y)
+    dx_val = isnothing(dx_approx) ? _horizontal_spacing(base_g, :x) : Float64(dx_approx)
+    dy_val = isnothing(dy_approx) ? _horizontal_spacing(base_g, :y) : Float64(dy_approx)
     # Smallest vertical cell, NOT Lz/Nz: see `min_vertical_spacing`. This single line is the
     # difference between a stable surface layer and a diverging one on a stretched grid.
-    dz_approx = min_vertical_spacing(base_g)
+    dz_val = isnothing(dz_approx) ? min_vertical_spacing(base_g) : Float64(dz_approx)
 
-    cfl_x = (u_max * Δt) / max(1.0, dx_approx)
-    cfl_y = (v_max * Δt) / max(1.0, dy_approx)
+    cfl_x = (u_max * Δt) / max(1.0, dx_val)
+    cfl_y = (v_max * Δt) / max(1.0, dy_val)
 
     # Layer-resolved vertical Courant number:
     # On a vertically stretched grid, Δz varies by orders of magnitude (e.g. 10 m at the
@@ -315,7 +335,13 @@ function compute_advective_cfl(
     # CFL_z = max_k (max_{i,j}(|w_{i,j,k}|, |w_{i,j,k+1}|) * Δt / Δz_k).
     nz = base_g.Nz
     cfl_z = 0.0
-    if hasproperty(base_g, :z) && hasproperty(base_g.z, :Δᵃᵃᶜ)
+    if !isnothing(dz_vec) && length(dz_vec) >= nz && length(w_face_max) >= nz + 1
+        @inbounds for k in 1:nz
+            dz_k = Float64(dz_vec[k])
+            w_k = max(w_face_max[k], w_face_max[k + 1])
+            cfl_z = max(cfl_z, (w_k * Δt) / max(1.0, dz_k))
+        end
+    elseif hasproperty(base_g, :z) && hasproperty(base_g.z, :Δᵃᵃᶜ)
         dz_raw = base_g.z.Δᵃᵃᶜ
         if dz_raw isa Real
             dz_k = Float64(dz_raw)
@@ -325,21 +351,17 @@ function compute_advective_cfl(
             # values, and on a stretched grid they are the thicknesses of layers that are
             # not there. Reading them would pair the surface layer's velocity with a
             # thickness from the other end of the column.
-            dz_vec = _interior_1d(to_cpu_offset_array(dz_raw), base_g)
-            for k in 1:nz
-                dz_k = Float64(dz_vec[k])
-                w_bot = maximum(abs, @view(w_int[:, :, k]))
-                w_top = maximum(abs, @view(w_int[:, :, k + 1]))
-                w_k = max(w_bot, w_top)
+            dz_v = _interior_1d(to_cpu_offset_array(dz_raw), base_g)
+            @inbounds for k in 1:nz
+                dz_k = Float64(dz_v[k])
+                w_k = max(w_face_max[k], w_face_max[k + 1])
                 cfl_z = max(cfl_z, (w_k * Δt) / max(1.0, dz_k))
             end
         else
-            dz_approx = min_vertical_spacing(base_g)
-            cfl_z = (w_max * Δt) / max(1.0, dz_approx)
+            cfl_z = (w_max * Δt) / max(1.0, dz_val)
         end
     else
-        dz_approx = min_vertical_spacing(base_g)
-        cfl_z = (w_max * Δt) / max(1.0, dz_approx)
+        cfl_z = (w_max * Δt) / max(1.0, dz_val)
     end
 
     cfl_adv = max(cfl_x, cfl_y, cfl_z)
@@ -351,9 +373,10 @@ function compute_advective_cfl(
     # here either: a coefficient for friction the model does not have is a protection
     # that is not protecting anything.
     speed_h = sqrt(u_max^2 + v_max^2)
-    cfl_drag = cd_drag * speed_h * Δt
+    dz_bot = Float64(dz_val)
+    cfl_drag = cd_drag * speed_h * Δt / max(1.0, dz_bot)
 
-    return Float64(max(cfl_adv, 0.5 * cfl_drag))
+    return (Float64(max(cfl_adv, 0.5 * cfl_drag)), Float64(u_max), Float64(v_max))
 end
 
 """
@@ -367,8 +390,8 @@ Locate the newest valid JLD2 checkpoint archive for a run in `checkpoint_dir` ma
 When `validate` is true (the default), candidates are checked in descending iteration order
 until a readable JLD2 archive with intact metadata is found via `inspect_hydrodynamic_checkpoint`.
 If an interrupted or partial checkpoint write occurred during an unhandled termination, the
-function skips the corrupted candidate and automatically falls back to the latest intact
-checkpoint, ensuring reliable restart. Returns `nothing` if no valid checkpoint exists.
+function skips the corrupted candidate and falls back to the latest intact checkpoint for
+restart. Returns `nothing` if no valid checkpoint exists.
 
 # Inputs
 - `checkpoint_dir::AbstractString`: Directory containing checkpoint archives.
@@ -694,9 +717,11 @@ function verify_checkpoint_compatibility(
                 # Exclude boundary halos from the physical stability check.
                 res_halos = checkpoint_halos(f, size(u_data); halos = halos)
                 lo = res_halos .+ 1
-                hi = size(u_data) .- res_halos
-                interior_view(d) = (ndims(d) == 3 && all(hi .>= lo)) ?
-                    @view(d[lo[1]:hi[1], lo[2]:hi[2], lo[3]:hi[3]]) : d
+                interior_view(d) = begin
+                    ndims(d) == 3 || return d
+                    hi_d = size(d) .- res_halos
+                    all(hi_d .>= lo) ? @view(d[lo[1]:hi_d[1], lo[2]:hi_d[2], lo[3]:hi_d[3]]) : d
+                end
 
                 max_u = maximum(abs, interior_view(u_data))
 
@@ -734,15 +759,8 @@ function is_model_velocity_stable(model; divergence_velocity_limit::Real = 20.0)
     try
         u_int = interior(model.velocities.u)
         v_int = interior(model.velocities.v)
-        nx_c = min(size(u_int, 1), size(v_int, 1))
-        ny_c = min(size(u_int, 2), size(v_int, 2))
-        nz_c = min(size(u_int, 3), size(v_int, 3))
-        
-        u_sub = @view u_int[1:nx_c, 1:ny_c, 1:nz_c]
-        v_sub = @view v_int[1:nx_c, 1:ny_c, 1:nz_c]
-        
-        max_u = maximum(abs, u_sub)
-        max_v = maximum(abs, v_sub)
+        max_u = maximum(abs, u_int)
+        max_v = maximum(abs, v_int)
         spd_max = max(max_u, max_v)
         
         is_stable = !(isnan(spd_max) || isinf(spd_max) || spd_max > divergence_velocity_limit)
@@ -896,6 +914,16 @@ function closure_diffusivity_constants(model)
     closures = model.closure isa Tuple ? model.closure : (model.closure,)
     for c in closures
         (c isa Tuple || c isa NamedTuple) && continue
+        c isa Oceananigans.TurbulenceClosures.HorizontalScalarDiffusivity && continue
+        if hasproperty(c, :background_κz) || hasproperty(c, :background_νz)
+            k_raw = hasproperty(c, :background_κz) ? getproperty(c, :background_κz) : nothing
+            n_raw = hasproperty(c, :background_νz) ? getproperty(c, :background_νz) : nothing
+            κ_cand = isnothing(k_raw) ? nothing : scalar_or_constant(k_raw)
+            ν_cand = isnothing(n_raw) ? nothing : scalar_or_constant(n_raw)
+            !isnothing(κ_cand) && (κ = κ_cand)
+            !isnothing(ν_cand) && (ν = ν_cand)
+            continue
+        end
         hasproperty(c, :κ) || continue
         hasproperty(c, :ν) || continue
         k_raw = getproperty(c, :κ)
@@ -1119,7 +1147,9 @@ function fill_seawater_density!(ρ_field, model)
     # something the diagnostics need — they are read from the interior and the halo is
     # masked by the immersed boundary. So the buffer starts life filled with the equation
     # of state's reference density and only the interior is ever evaluated.
-    host = fill(Float64(eos.reference_density), size(data))
+    host = OffsetArrays.OffsetArray(
+        fill(Float64(eos.reference_density), size(data)), axes(data)
+    )
 
     # Interior index range per dimension. `indices(field, k)` reports a Colon, so the
     # halo width is derived from the data axes against the underlying grid's interior
@@ -1130,26 +1160,33 @@ function fill_seawater_density!(ρ_field, model)
     iy = (first(ax2) + (length(ax2) - Ny) ÷ 2) : (first(ax2) + (length(ax2) - Ny) ÷ 2 + Ny - 1)
     iz = (first(ax3) + (length(ax3) - Nz) ÷ 2) : (first(ax3) + (length(ax3) - Nz) ÷ 2 + Nz - 1)
 
-    # A halo column is still at a real depth, so the interior index is clamped into 1:Nz
-    # when the vertical coordinate is sampled.
-    k_phys(k) = clamp(k - first(iz) + 1, 1, Nz)
-
     @inbounds for k in iz, j in iy, i in ix
-        z = Float64(Oceananigans.Grids.znode(k_phys(k), cpu_grid, Center()))
+        k_phys = k - first(iz) + 1
+        z = Float64(Oceananigans.Grids.znode(k_phys, cpu_grid, Center()))
         Ti = Float64(T_in[i, j, k])
         Si = Float64(S_in[i, j, k])
 
-        # Clamp into the polynomial's validity box; land cells legitimately hold T = S = 0,
-        # and any residual uninitialised memory is caught by the isfinite guard.
-        value = (isfinite(Ti) && isfinite(Si)) ?
-                ρ(clamp(Ti, -2.0, 40.0), clamp(Si, 0.0, 42.0), z, eos) :
+        value = (isfinite(Ti) && isfinite(Si) &&
+                 -5.0 <= Ti <= 45.0 && 0.0 <= Si <= 50.0) ?
+                ρ(Ti, Si, z, eos) :
                 Float64(eos.reference_density)
 
         host[i, j, k] = isfinite(value) ? value : Float64(eos.reference_density)
     end
 
+    # Extrapolate bottom and top interior slices into vertical halos so centered
+    # vertical derivatives near the seabed and surface remain continuous.
+    k_bot = first(iz)
+    k_top = last(iz)
+    @inbounds for k in first(ax3):(k_bot - 1), j in iy, i in ix
+        host[i, j, k] = host[i, j, k_bot]
+    end
+    @inbounds for k in (k_top + 1):last(ax3), j in iy, i in ix
+        host[i, j, k] = host[i, j, k_top]
+    end
+
     # Copy back in place so the caller's field object is updated, on CPU or device alike.
-    copyto!(data, host)
+    copyto!(parent(data), parent(host))
 
     return ρ_field
 end
@@ -1199,7 +1236,7 @@ function native_stratification_diagnostics(model)
     # filled with a placeholder.
     #
     # NOTE: Native ρ/N² diagnostics are currently CPU-only because the TEOS-10 equation
-    # of state is not isbits and cannot be called from GPU kernels. On GPU we skip these
+    # of state is not isbits and cannot be called from GPU kernels. On GPU, skip these
     # diagnostics entirely (the GPU path has deeper stability issues in any case).
     if hasproperty(model, :tracers) && haskey(model.tracers, :T) && haskey(model.tracers, :S) &&
        !isnothing(model_equation_of_state(model)) &&
@@ -1274,14 +1311,14 @@ plain vectors instead of attempting type reconstruction.
 Coordinates are geographic degrees for `lons`/`lats` and metres (negative down) for
 `depths`, matching the conventions used throughout the package.
 """
-function write_grid_coordinates(model, output_path::AbstractString)
+function write_grid_coordinates(model, output_path::AbstractString; projection = nothing)
     base, _ = splitext(output_path)
     sidecar = string(base, "_grid.jld2")
 
     base_g = model.grid isa ImmersedBoundaryGrid ? model.grid.underlying_grid : model.grid
     cpu_g = architecture(base_g) isa GPU ? on_architecture(CPU(), base_g) : base_g
 
-    lons, lats = _grid_interior_centres(cpu_g)
+    lons, lats = _grid_interior_centres(cpu_g; projection = projection)
     depths = [Float64(Oceananigans.Grids.znode(k, cpu_g, Center())) for k in 1:cpu_g.Nz]
     halo = (Int(cpu_g.Hx), Int(cpu_g.Hy), Int(cpu_g.Hz))
     grid_size = (Int(cpu_g.Nx), Int(cpu_g.Ny), Int(cpu_g.Nz))
@@ -1403,9 +1440,11 @@ function setup_hydrodynamic_simulation(
     checkpoint_keep::Int = 3,
     pickup::Union{Bool, Symbol, String, Int} = :auto,
     watchdog::Bool = true,
-    divergence_velocity_limit::Real = 20.0
+    divergence_velocity_limit::Real = 20.0,
+    target_wave_cfl::Real = 0.5,
+    projection = nothing
 )
-    mkpath(dirname(output_path))
+    enable_output && mkpath(dirname(output_path))
     full_output_path = output_path
 
     # Resolve checkpoint directory
@@ -1463,48 +1502,68 @@ function setup_hydrodynamic_simulation(
 
     sim = Simulation(model, Δt = Δt, stop_time = stop_time)
 
-    # 1. Progress reporting callback
+    # Precompute static grid metrics and coordinates once on the host so per-step callbacks
+    # (`adapt_fn`, `progress_fn`, `stability_check`) never copy grid arrays from GPU to CPU.
+    base_g_cached = model.grid isa ImmersedBoundaryGrid ? model.grid.underlying_grid : model.grid
+    dx_cached = try _horizontal_spacing(base_g_cached, :x) catch; nothing end
+    dy_cached = try _horizontal_spacing(base_g_cached, :y) catch; nothing end
+    dz_cached = try min_vertical_spacing(base_g_cached) catch; nothing end
+    dz_vec_cached = try
+        if hasproperty(base_g_cached, :z) && hasproperty(base_g_cached.z, :Δᵃᵃᶜ) &&
+           base_g_cached.z.Δᵃᵃᶜ isa AbstractArray
+            collect(Float64, _interior_1d(to_cpu_offset_array(base_g_cached.z.Δᵃᵃᶜ), base_g_cached))
+        else
+            nothing
+        end
+    catch
+        nothing
+    end
+    c_wave_cached = try
+        z_faces_max = if hasproperty(base_g_cached, :z) && hasproperty(base_g_cached.z, :cᵃᵃᶠ)
+            zc = _interior_1d(to_cpu_offset_array(base_g_cached.z.cᵃᵃᶠ), base_g_cached)
+            maximum(abs, collect(Float64, zc))
+        else
+            abs(Float64(base_g_cached.Lz))
+        end
+        sqrt(9.80665 * z_faces_max)
+    catch
+        nothing
+    end
+    coords_cached = try extract_grid_coordinates(model.grid) catch; nothing end
+    planar_cached = _planar_grid(model)
+
+    # Progress reporting callback
     prog_sched = if progress_schedule isa Int
         IterationInterval(progress_schedule)
     else
         TimeInterval(progress_schedule)
     end
 
+    # Copy to host only when locating 3D peak indices; GPUArrays.findmax fails on CUDA SubArrays.
+    _findmax_abs(arr) = findmax(abs, arr isa Array ? arr : Array(arr))
+
     progress_fn(s) = begin
         u_max = maximum(abs, interior(s.model.velocities.u))
         v_max = maximum(abs, interior(s.model.velocities.v))
-        cfl_val = compute_advective_cfl(s.model, s.Δt; cd_drag = cd_drag)
-        # Report the vertical velocity, the three directional Courant numbers and the
-        # free-surface range alongside the advective CFL. `compute_advective_cfl` returns only
-        # the MAXIMUM of the three, so on this grid it was impossible to tell from the log
-        # which direction was actually limiting the step -- and a CFL of 6 against a 0.20
-        # target is a scheme running far outside its stability limit, so knowing which
-        # direction is responsible is the whole diagnosis.
-        w_int = on_architecture(CPU(), interior(s.model.velocities.w))
-        w_max, loc_w = findmax(abs, w_int)
+        w_dev = interior(s.model.velocities.w)
+        w_max, loc_w = _findmax_abs(w_dev)
+        w_face_max = collect(Float64, vec(maximum(abs, w_dev; dims = (1, 2))))
         w_loc_txt = try
-            lon_w, lat_w, dep_w = velocity_peak_location(s, loc_w)
-            " (at $(format_geographic_location(lon_w, lat_w, dep_w; planar = _planar_grid(s))))"
+            lon_w, lat_w, dep_w = velocity_peak_location(s, loc_w; coords = coords_cached)
+            " (at $(format_geographic_location(lon_w, lat_w, dep_w; planar = planar_cached)))"
         catch
             ""
         end
-        # The grid-metric breakdown is best-effort: the metric field names differ between the
-        # underlying grid of an `ImmersedBoundaryGrid` and a bare `LatitudeLongitudeGrid`, and
-        # guessing them wrong would turn a diagnostic into the very failure it is meant to
-        # report. `w_max` and the free-surface range are the numbers that matter here, and both
-        # are always available, so a failure to read the metrics costs detail, not the run.
         metrics = try
-            base_g = s.model.grid isa ImmersedBoundaryGrid ? s.model.grid.underlying_grid : s.model.grid
-            dz_min = min_vertical_spacing(base_g)
-            dx_m = _horizontal_spacing(base_g, :x)
-            dy_m = _horizontal_spacing(base_g, :y)
+            dx_m = isnothing(dx_cached) ? _horizontal_spacing(base_g_cached, :x) : dx_cached
+            dy_m = isnothing(dy_cached) ? _horizontal_spacing(base_g_cached, :y) : dy_cached
+            dz_min = isnothing(dz_cached) ? min_vertical_spacing(base_g_cached) : dz_cached
             cflz_val = 0.0
-            if hasproperty(base_g, :z) && hasproperty(base_g.z, :Δᵃᵃᶜ)
-                dz_vec_p = _interior_1d(to_cpu_offset_array(base_g.z.Δᵃᵃᶜ), base_g)
-                for k in 1:base_g.Nz
-                    dz_k = Float64(dz_vec_p[k])
-                    w_k = max(maximum(abs, @view(w_int[:, :, k])),
-                              maximum(abs, @view(w_int[:, :, k + 1])))
+            if !isnothing(dz_vec_cached) && length(dz_vec_cached) >= base_g_cached.Nz &&
+               length(w_face_max) >= base_g_cached.Nz + 1
+                @inbounds for k in 1:base_g_cached.Nz
+                    dz_k = Float64(dz_vec_cached[k])
+                    w_k = max(w_face_max[k], w_face_max[k + 1])
                     cflz_val = max(cflz_val, (w_k * s.Δt) / max(1.0, dz_k))
                 end
             else
@@ -1518,6 +1577,20 @@ function setup_hydrodynamic_simulation(
              cflz = cflz_val)
         catch
             nothing
+        end
+        cfl_val = if !isnothing(metrics)
+            speed_h = sqrt(u_max^2 + v_max^2)
+            cfl_drag = cd_drag * speed_h * s.Δt / max(1.0, metrics.dz_m)
+            max(metrics.cflx, metrics.cfly, metrics.cflz, 0.5 * cfl_drag)
+        else
+            compute_advective_cfl(
+                s.model, s.Δt;
+                cd_drag = cd_drag,
+                dx_approx = dx_cached,
+                dy_approx = dy_cached,
+                dz_approx = dz_cached,
+                dz_vec = dz_vec_cached
+            )
         end
         # Free-surface excursion, in metres. A barotropic acceleration shows up here first:
         # if eta grows without bound the barotropic velocity follows, and the divergence
@@ -1552,7 +1625,7 @@ function setup_hydrodynamic_simulation(
     end
     sim.callbacks[:progress] = Callback(progress_fn, prog_sched)
 
-    # 2. Adaptive time step management
+    # Adaptive time step management
     #
     # This is deliberately NOT Oceananigans' `TimeStepWizard`. The wizard derives its Courant
     # number from the horizontal grid metrics alone, and on this model that is blind to the
@@ -1570,45 +1643,63 @@ function setup_hydrodynamic_simulation(
     # every iteration rather than every 5, and is allowed to halve dt in a single step: the
     # growth being controlled is exponential, so a controller limited to a 0.5x change every
     # fifth iteration cannot catch up once it starts falling behind.
+    last_uv_cache = Ref((0.0, 0.0, -1))
     if adaptive_time_step
         adapt_fn = function (s)
-            cfl = compute_advective_cfl(s.model, s.Δt; cd_drag = cd_drag)
-            if isfinite(cfl) && cfl > 0
-                # Scale so the next step lands on the target, then bound the change to a
-                # factor of two in either direction: unbounded scaling lets a single noisy
-                # field maximum collapse dt to the floor, and a factor-of-two cap per step
-                # still removes a CFL of 6 in about three iterations.
-                s.Δt = clamp(s.Δt * (target_cfl / cfl), 0.5 * s.Δt, 2.0 * s.Δt)
-                s.Δt = clamp(s.Δt, Float64(min_Δt), Float64(max_Δt))
+            cfl, u_max_cfl, v_max_cfl = _compute_advective_cfl_with_uv(
+                s.model, s.Δt;
+                cd_drag = cd_drag,
+                dx_approx = dx_cached,
+                dy_approx = dy_cached,
+                dz_approx = dz_cached,
+                dz_vec = dz_vec_cached
+            )
+            last_uv_cache[] = (u_max_cfl, v_max_cfl, iteration(s))
+            isfinite(cfl) || error(
+                "Non-finite advective CFL ($(cfl)) encountered at t=$(s.model.clock.time) s."
+            )
+            dt_min = Float64(min_Δt)
+            dt_max = Float64(max_Δt)
+            if cfl > 0.0
+                # Scale toward target_cfl, capped at 0.5x..2.0x per step and bounded by
+                # [min_Δt, max_Δt]; throw if CFL exceeds 1.0 even at min_Δt.
+                cfl_at_min = cfl * (dt_min / s.Δt)
+                if cfl_at_min > 1.0
+                    error(
+                        "Adaptive time step violated CFL at min_Δt=$(dt_min) s " *
+                        "(CFL=$(round(cfl_at_min, sigdigits = 4)))."
+                    )
+                end
+                scaled_dt = s.Δt * (target_cfl / cfl)
+                step_dt = min(2.0 * s.Δt, max(0.5 * s.Δt, scaled_dt))
+                s.Δt = max(dt_min, min(dt_max, step_dt))
+            else
+                # Zero-flow state: allow Δt to ramp smoothly up to dt_max.
+                s.Δt = max(dt_min, min(dt_max, 2.0 * s.Δt))
+            end
 
-                # Barotropic wave CFL guard: split-explicit free surface subcycles the
-                # barotropic mode at Δt / substeps, but a guard prevents the controller
-                # from growing Δt into a regime where external gravity waves go unstable.
-                # c = sqrt(g * H_max); barotropic_dt = Δt / substeps.
-                try
-                    base_g = s.model.grid isa ImmersedBoundaryGrid ?
-                             s.model.grid.underlying_grid : s.model.grid
-                    g = 9.80665
-                    # Deepest water column (positive depth below surface).
-                    z_faces = if hasproperty(base_g, :z) && hasproperty(base_g.z, :cᵃᵃᶠ)
-                        # The INTERIOR faces: the halo extrapolates the column past the bed,
-                        # and a depth the model does not have is not a depth to reason about.
-                        zc = _interior_1d(to_cpu_offset_array(base_g.z.cᵃᵃᶠ), base_g)
-                        maximum(abs, collect(Float64, zc))
-                    else
-                        abs(Float64(base_g.Lz))
+            # Barotropic wave CFL guard: split-explicit free surface subcycles the
+            # barotropic mode at Δt / substeps, bounded by the finer horizontal spacing.
+            if !isnothing(c_wave_cached) && !isnothing(dx_cached) &&
+               c_wave_cached > 0.0 &&
+               s.model.free_surface isa
+               Oceananigans.Models.HydrostaticFreeSurfaceModels.SplitExplicitFreeSurface
+                substeps = max(1, length(s.model.free_surface.substepping.averaging_weights))
+                dx_wave = min(
+                    max(1.0, dx_cached),
+                    isnothing(dy_cached) ? Inf : max(1.0, dy_cached)
+                )
+                cfl_wave = c_wave_cached * (s.Δt / substeps) / dx_wave
+                if cfl_wave > Float64(target_wave_cfl)
+                    cfl_wave_min = c_wave_cached * (dt_min / substeps) / dx_wave
+                    if cfl_wave_min > 0.9
+                        error(
+                            "Barotropic gravity-wave CFL violated at min_Δt=$(dt_min) s " *
+                            "(CFL_wave=$(round(cfl_wave_min, sigdigits = 4)))."
+                        )
                     end
-                    c_wave = sqrt(g * z_faces)
-                    # Minimum horizontal spacing.
-                    dx_min = _horizontal_spacing(base_g, :x)
-                    substeps = 45  # matches SplitExplicitFreeSurface in driver.jl
-                    cfl_wave = c_wave * (s.Δt / substeps) / max(1.0, dx_min)
-                    if cfl_wave > 0.5
-                        s.Δt = min(s.Δt, 0.5 * substeps * max(1.0, dx_min) / c_wave)
-                        s.Δt = clamp(s.Δt, Float64(min_Δt), Float64(max_Δt))
-                    end
-                catch
-                    # Guard is best-effort: if grid metrics are unavailable, rely on advective CFL.
+                    wave_dt = Float64(target_wave_cfl) * substeps * dx_wave / c_wave_cached
+                    s.Δt = max(dt_min, min(s.Δt, wave_dt))
                 end
             end
             return nothing
@@ -1616,56 +1707,56 @@ function setup_hydrodynamic_simulation(
         sim.callbacks[:wizard] = Callback(adapt_fn, IterationInterval(1))
     end
 
-    # 3. Numerical stability watchdog callback
+    # Numerical stability watchdog callback
     if watchdog
         stability_check(s) = begin
-            # `u` and `v` sit on staggered face axes, so their interiors are *not* the same
-            # shape: `u` is (nx+1, ny, nz) and `v` is (nx, ny+1, nz). Broadcasting the two
-            # against each other therefore always fails with a DimensionMismatch, so both are
-            # first restricted to the footprint they share. Only the high end of each axis is
-            # dropped, so the remaining indices still address the same metric entries below.
             u_int = interior(s.model.velocities.u)
             v_int = interior(s.model.velocities.v)
-            nx_c = min(size(u_int, 1), size(v_int, 1))
-            ny_c = min(size(u_int, 2), size(v_int, 2))
-            spd = max.(
-                abs.(u_int[1:nx_c, 1:ny_c, :]),
-                abs.(v_int[1:nx_c, 1:ny_c, :])
-            )
-            # Where is the maximum? A bare magnitude cannot distinguish a localised problem
-            # (the Bay of Fundy narrows, a steep bank, a sponge edge) from a domain-wide one,
-            # and those call for completely different fixes.
-            spd_max, loc = findmax(spd)
-            if isnan(spd_max) || isinf(spd_max)
-                lon_loc, lat_loc, dep_loc = velocity_peak_location(s, loc)
-                loc_str = format_geographic_location(lon_loc, lat_loc, dep_loc; planar = _planar_grid(s))
-                error(
-                    "Numerical divergence detected at iteration $(iteration(s)), " *
-                    "time $(prettytime(s)). Velocity magnitude u_max = $(spd_max) m/s " *
-                    "(non-finite) at $(loc_str)."
-                )
-            elseif spd_max > divergence_velocity_limit && (iteration(s) % 50 == 0)
-                lon_loc, lat_loc, dep_loc = velocity_peak_location(s, loc)
-                loc_str = format_geographic_location(lon_loc, lat_loc, dep_loc; planar = _planar_grid(s))
-                @warn(
-                    "Elevated interior velocity magnitude: max(|u|,|v|) = " *
-                    "$(round(spd_max, digits=2)) m/s at iteration $(iteration(s)) ($(prettytime(s))), " *
-                    "located at $(loc_str). Continuing."
-                )
-            elseif spd_max > 5.0 && (iteration(s) % 50 == 0)
-                lon_loc, lat_loc, dep_loc = velocity_peak_location(s, loc)
-                loc_str = format_geographic_location(lon_loc, lat_loc, dep_loc; planar = _planar_grid(s))
-                @warn(
-                    "Elevated interior velocity magnitude: max(|u|,|v|) = " *
-                    "$(round(spd_max, digits=2)) m/s at iteration $(iteration(s)) ($(prettytime(s))), " *
-                    "located at $(loc_str)."
-                )
+            cached = last_uv_cache[]
+            u_max, v_max = if cached[3] == iteration(s)
+                (cached[1], cached[2])
+            else
+                (Float64(maximum(abs, u_int)), Float64(maximum(abs, v_int)))
+            end
+            spd_max = max(u_max, v_max)
+            # Only allocate / locate the 3D peak index when a threshold or NaN is triggered.
+            if isnan(spd_max) || isinf(spd_max) || spd_max > 5.0 || spd_max > divergence_velocity_limit
+                loc = if u_max >= v_max || isnan(u_max)
+                    _findmax_abs(u_int)[2]
+                else
+                    _findmax_abs(v_int)[2]
+                end
+                if isnan(spd_max) || isinf(spd_max)
+                    lon_loc, lat_loc, dep_loc = velocity_peak_location(s, loc; coords = coords_cached)
+                    loc_str = format_geographic_location(lon_loc, lat_loc, dep_loc; planar = planar_cached)
+                    error(
+                        "Numerical divergence detected at iteration $(iteration(s)), " *
+                        "time $(prettytime(s)). Velocity magnitude u_max = $(spd_max) m/s " *
+                        "(non-finite) at $(loc_str)."
+                    )
+                elseif spd_max > divergence_velocity_limit
+                    lon_loc, lat_loc, dep_loc = velocity_peak_location(s, loc; coords = coords_cached)
+                    loc_str = format_geographic_location(lon_loc, lat_loc, dep_loc; planar = planar_cached)
+                    error(
+                        "Velocity magnitude exceeded divergence_velocity_limit ($(divergence_velocity_limit) m/s): " *
+                        "max(|u|,|v|) = $(round(spd_max, digits=2)) m/s at iteration $(iteration(s)) " *
+                        "($(prettytime(s))), located at $(loc_str)."
+                    )
+                elseif spd_max > 5.0 && (iteration(s) % 50 == 0)
+                    lon_loc, lat_loc, dep_loc = velocity_peak_location(s, loc; coords = coords_cached)
+                    loc_str = format_geographic_location(lon_loc, lat_loc, dep_loc; planar = planar_cached)
+                    @warn(
+                        "Elevated interior velocity magnitude: max(|u|,|v|) = " *
+                        "$(round(spd_max, digits=2)) m/s at iteration $(iteration(s)) ($(prettytime(s))), " *
+                        "located at $(loc_str)."
+                    )
+                end
             end
         end
         sim.callbacks[:watchdog] = Callback(stability_check, IterationInterval(50))
     end
 
-    # 4. Field output writing
+    # Field output writing
     if enable_output
         outputs_dict = Dict{Symbol, Any}(
             :u => model.velocities.u,
@@ -1692,21 +1783,15 @@ function setup_hydrodynamic_simulation(
             strat_dict = Dict{Symbol, Any}()
         end
 
-        out_sched = if output_schedule isa Int
-            IterationInterval(output_schedule)
-        else
-            TimeInterval(output_schedule)
-        end
+        make_out_sched() = output_schedule isa Int ?
+            IterationInterval(output_schedule) : TimeInterval(output_schedule)
 
-        # ρ is derived from the prognostic `T`/`S` tracers, so it has to be recomputed as
-        # the simulation advances; `∂z(ρ)` is an operation and is recomputed by the writer
-        # itself. Oceananigans runs `TimeStepCallsite` callbacks before the output writers on
-        # each tick (see `Simulations/run.jl`), so sharing the writer's schedule guarantees ρ
-        # is current at the moment it is written rather than one interval behind.
+        # Construct independent schedule instances for the callback and JLD2Writer so
+        # advancing one does not suppress the other.
         if include_diagnostics && haskey(strat_dict, :ρ)
             sim.callbacks[:stratification] = Callback(
                 s -> refresh_stratification_diagnostics!(strat_dict, s.model),
-                out_sched
+                make_out_sched()
             )
         end
 
@@ -1714,7 +1799,7 @@ function setup_hydrodynamic_simulation(
             model,
             outputs_dict,
             filename = full_output_path,
-            schedule = out_sched,
+            schedule = make_out_sched(),
             overwrite_files = resolved_overwrite
         )
         sim.output_writers[:fields] = writer
@@ -1727,10 +1812,10 @@ function setup_hydrodynamic_simulation(
         # `create_flow_interpolator_from_jld2` cannot read coordinates off it. Writing the
         # vectors explicitly is version-independent and removes the dependency on JLD2 type
         # reconstruction entirely.
-        write_grid_coordinates(model, full_output_path)
+        write_grid_coordinates(model, full_output_path; projection = projection)
     end
 
-    # 5. Prognostic state checkpointing
+    # Prognostic state checkpointing
     if enable_checkpoint
         cp_sched_val = (isnothing(checkpoint_schedule) ||
                         (checkpoint_schedule isa Real && checkpoint_schedule <= 0)) ?
@@ -1768,6 +1853,14 @@ function setup_hydrodynamic_simulation(
         end
     end
 
+    if haskey(_MODEL_BOUNDARY_UPDATERS, model)
+        sim.model.clock.time > 0 && update_monthly_boundary_targets!(sim)
+        sim.callbacks[:monthly_boundary_updater] = Oceananigans.Callback(
+            update_monthly_boundary_targets!,
+            TimeInterval(86400.0)
+        )
+    end
+
     return sim
 end
 
@@ -1801,7 +1894,7 @@ from discrete checkpoint iteration `k` without recomputing preceding time steps.
 - `verbose::Bool`: Whether to log progress, elapsed wall-clock time, and completion.
 
 # Outputs
-- `Simulation`: Completed or gracefully paused simulation instance.
+- `Simulation`: Completed or paused simulation instance.
 
 # References
 - Ramadhan, A., et al. (2020). *JOSS*, 5(53), 2018.
@@ -1810,7 +1903,8 @@ function run_hydrodynamic_simulation!(
     simulation;
     pickup::Union{Bool, Symbol, String, Int} = :auto,
     checkpoint_at_end::Bool = true,
-    verbose::Bool = true
+    verbose::Bool = true,
+    divergence_velocity_limit::Real = 20.0
 )
     # Resolve pickup target
     actual_pickup = if pickup === :auto
@@ -1823,7 +1917,9 @@ function run_hydrodynamic_simulation!(
             m_halos = (base_g.Hx, base_g.Hy, base_g.Hz)
             valid_cp = nothing
             for cp in candidates
-                if verify_checkpoint_compatibility(cp, m_dim; halos = m_halos)
+                if verify_checkpoint_compatibility(
+                    cp, m_dim; halos = m_halos, divergence_velocity_limit = divergence_velocity_limit
+                )
                     valid_cp = cp
                     break
                 else
@@ -1851,13 +1947,39 @@ function run_hydrodynamic_simulation!(
         end
     end
 
+    pickup_iter = if actual_pickup isa AbstractString
+        m_pk = match(r"_iteration(\d+)\.jld2$", basename(actual_pickup))
+        !isnothing(m_pk) ? something(tryparse(Int, m_pk.captures[1]), 0) : iteration(simulation)
+    elseif actual_pickup === true
+        # Resolve the latest checkpoint iteration so the emergency checkpoint guard is accurate.
+        cp_writer = get(simulation.output_writers, :checkpointer, nothing)
+        if !isnothing(cp_writer)
+            latest_cp = find_latest_checkpoint(cp_writer.dir; prefix = cp_writer.prefix)
+            if !isnothing(latest_cp)
+                m_pk = match(r"_iteration(\d+)\.jld2$", basename(latest_cp))
+                !isnothing(m_pk) ? something(tryparse(Int, m_pk.captures[1]), 0) : 0
+            else
+                iteration(simulation)
+            end
+        else
+            iteration(simulation)
+        end
+    else
+        iteration(simulation)
+    end
+
     start_wall_time = time()
     try
         run!(simulation; pickup = actual_pickup, checkpoint_at_end = checkpoint_at_end)
+        flush_output_callback!(simulation)
         if haskey(simulation.callbacks, :checkpoint_pruner)
             simulation.callbacks[:checkpoint_pruner].func(simulation)
         end
     catch err
+        try
+            flush_output_callback!(simulation)
+        catch
+        end
         if err isa InterruptException
             @warn(
                 "Hydrodynamic simulation interrupted at iteration $(iteration(simulation)), " *
@@ -1866,7 +1988,10 @@ function run_hydrodynamic_simulation!(
             # Perform emergency state checkpoint if numerically stable
             if haskey(simulation.output_writers, :checkpointer)
                 try
-                    stable, max_spd = is_model_velocity_stable(simulation.model)
+                    stable, max_spd = is_model_velocity_stable(
+                        simulation.model;
+                        divergence_velocity_limit = divergence_velocity_limit
+                    )
                     if stable
                         checkpoint(simulation)
                         cp_w = simulation.output_writers[:checkpointer]
@@ -1890,16 +2015,18 @@ function run_hydrodynamic_simulation!(
                 "time: $(prettytime(simulation))",
                 exception = (err, catch_backtrace())
             )
-            # Attempt emergency state serialization if model remains numerically stable
-            if haskey(simulation.output_writers, :checkpointer)
+            # Attempt emergency state serialization only if the run made meaningful progress
+            # past pickup and remains numerically stable; do not prune earlier checkpoints.
+            if haskey(simulation.output_writers, :checkpointer) &&
+               iteration(simulation) > pickup_iter + 10
                 try
-                    stable, max_spd = is_model_velocity_stable(simulation.model)
+                    stable, max_spd = is_model_velocity_stable(
+                        simulation.model;
+                        divergence_velocity_limit = divergence_velocity_limit
+                    )
                     if stable
                         checkpoint(simulation)
                         cp_w = simulation.output_writers[:checkpointer]
-                        if haskey(simulation.callbacks, :checkpoint_pruner)
-                            simulation.callbacks[:checkpoint_pruner].func(simulation)
-                        end
                         @info "Emergency restart checkpoint safely saved to: $(cp_w.dir)"
                     end
                 catch cp_err
@@ -2189,9 +2316,16 @@ if !isfile(jld2_filepath)
     keep = trues(nt_total)
     if !isnothing(t_window)
         lo, hi = Float64(t_window[1]), Float64(t_window[2])
+        lo <= hi || throw(ArgumentError("t_window requires lo <= hi, got $(t_window)."))
+        (hi >= t_lo && lo <= t_hi) || throw(ArgumentError(
+            "Requested t_window=$(t_window) does not overlap available span ($t_lo, $t_hi)."
+        ))
         keep .= (all_t .>= lo) .& (all_t .<= hi)
         if !any(keep)
-            keep[argmin(abs.(all_t .- clamp(lo, t_lo, t_hi)))] = true
+            idx_hi = searchsortedfirst(all_t, lo)
+            idx_lo = max(1, idx_hi - 1)
+            keep[idx_lo] = true
+            keep[min(nt_total, idx_hi)] = true
         end
     end
 
@@ -2224,11 +2358,35 @@ if !isfile(jld2_filepath)
     # numeric vectors. `serialized/grid` is deliberately not read: deserialising it yields an
     # opaque `JLD2.ReconstructedStatic`, because the grid's type parameters cannot be
     # resolved in the reading session.
-    first_part = parts[first(want)[1]]
+    first_part = parts[1]
     grid_path = string(first(splitext(first_part)), "_grid.jld2")
     coords = if isfile(grid_path)
         JLD2.jldopen(grid_path, "r") do cf
-            (lons = collect(Float64, cf["lons"]), lats = collect(Float64, cf["lats"]),
+            raw_lons = cf["lons"]
+            raw_lats = cf["lats"]
+            if ndims(raw_lons) == 2
+                max_lon_dev = maximum(abs.(raw_lons .- raw_lons[:, 1:1]))
+                if max_lon_dev > 1e-6
+                    throw(ArgumentError(
+                        "2D JLD2 grid lons are not separable (max deviation $(max_lon_dev)); " *
+                        "rotated or curvilinear grids are not supported by create_flow_interpolator_from_jld2"
+                    ))
+                end
+            end
+            if ndims(raw_lats) == 2
+                max_lat_dev = maximum(abs.(raw_lats .- raw_lats[1:1, :]))
+                if max_lat_dev > 1e-6
+                    throw(ArgumentError(
+                        "2D JLD2 grid lats are not separable (max deviation $(max_lat_dev)); " *
+                        "rotated or curvilinear grids are not supported by create_flow_interpolator_from_jld2"
+                    ))
+                end
+            end
+            lons_1d = ndims(raw_lons) == 2 ?
+                Float64.(raw_lons[:, 1]) : collect(Float64, raw_lons)
+            lats_1d = ndims(raw_lats) == 2 ?
+                Float64.(raw_lats[1, :]) : collect(Float64, raw_lats)
+            (lons = lons_1d, lats = lats_1d,
              depths = collect(Float64, cf["depths"]),
              halo = Int.(collect(cf["halo"])), size = Int.(collect(cf["size"])))
         end
@@ -2345,28 +2503,28 @@ has_eta = have_eta
 
     nx, ny, nz, nt = size(u_arr)
 
+    @inline function _bracket_weight(vals::AbstractVector{<:Real}, x::Real)
+        n = length(vals)
+        n <= 1 && return (1, 0.0)
+        xv = Float64(x)
+        v1 = Float64(vals[1])
+        vn = Float64(vals[n])
+        xv <= v1 && return (1, 0.0)
+        xv >= vn && return (n - 1, 1.0)
+        raw = searchsortedlast(vals, xv)
+        idx = ifelse(raw < 1, 1, ifelse(raw >= n, n - 1, raw))
+        vi = Float64(vals[idx])
+        denom = Float64(vals[idx + 1]) - vi
+        w = denom != 0.0 ? (xv - vi) / denom : 0.0
+        return (idx, ifelse(w < 0.0, 0.0, ifelse(w > 1.0, 1.0, w)))
+    end
+
     function flow_interpolator(lon::Real, lat::Real, z::Real, t::Real)
-        # Find spatial indices via binary search with boundary-safe clamping
-        i_f = searchsortedlast(lons_vec, Float64(lon))
-        j_f = searchsortedlast(lats_vec, Float64(lat))
-        k_f = searchsortedlast(deps_vec, Float64(z))
-        i = nx > 1 ? clamp(i_f, 1, nx - 1) : 1
-        j = ny > 1 ? clamp(j_f, 1, ny - 1) : 1
-        k = nz > 1 ? clamp(k_f, 1, nz - 1) : 1
-
-        # Spatial fractional coordinates
-        sx = (nx > 1 && (lons_vec[i+1] - lons_vec[i]) != 0.0) ?
-             clamp((Float64(lon) - lons_vec[i]) / (lons_vec[i+1] - lons_vec[i]), 0.0, 1.0) : 0.0
-        sy = (ny > 1 && (lats_vec[j+1] - lats_vec[j]) != 0.0) ?
-             clamp((Float64(lat) - lats_vec[j]) / (lats_vec[j+1] - lats_vec[j]), 0.0, 1.0) : 0.0
-        sz = (nz > 1 && (deps_vec[k+1] - deps_vec[k]) != 0.0) ?
-             clamp((Float64(z) - deps_vec[k])  / (deps_vec[k+1]  - deps_vec[k]),  0.0, 1.0) : 0.0
-
-        # Find temporal bracket
-        m_f = searchsortedlast(t_vec, Float64(t))
-        m   = nt > 1 ? clamp(m_f, 1, nt - 1) : 1
-        θ   = (nt > 1 && (t_vec[m+1] - t_vec[m]) != 0.0) ?
-              clamp((Float64(t) - t_vec[m]) / (t_vec[m+1] - t_vec[m]), 0.0, 1.0) : 0.0
+        # Find spatial and temporal brackets with boundary-hold semantics
+        i, sx = _bracket_weight(lons_vec, lon)
+        j, sy = _bracket_weight(lats_vec, lat)
+        k, sz = _bracket_weight(deps_vec, z)
+        m, θ  = _bracket_weight(t_vec, t)
 
         function sample_at_time(arr, time_idx)
             i_next = nx > 1 ? i + 1 : i

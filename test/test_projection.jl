@@ -232,12 +232,12 @@ const TethysFlow = TethysFlow
         )
         crs = T.CoordinateSystem(crs = "EPSG:4326")
         coords = Dict(
-            :lon => T.GeoArray(lon, (dims[1],), crs),
-            :lat => T.GeoArray(lat, (dims[2],), crs),
+            :lon => T.TethysArray(lon, (dims[1],), crs),
+            :lat => T.TethysArray(lat, (dims[2],), crs),
         )
-        source = T.GeoDataset(
-            Dict("u" => T.GeoArray(ones(2, 2, 1), dims, crs),
-                 "v" => T.GeoArray(zeros(2, 2, 1), dims, crs)),
+        source = T.TethysDataset(
+            Dict("u" => T.TethysArray(ones(2, 2, 1), dims, crs),
+                 "v" => T.TethysArray(zeros(2, 2, 1), dims, crs)),
             coords, Dict(:lon => dims[1], :lat => dims[2], :time => dims[3]),
             crs, Dict{String, Any}(), nothing, "projection_fixture")
         rotated = T.transform_vector_dataset(
@@ -259,5 +259,21 @@ const TethysFlow = TethysFlow
         tidal = TethysFlow.tidal_velocity_coefficients(coefficients)
         @test isapprox(tidal.u(x0, y0, 0.0, 0.0), expected_u; atol = 1e-12)
         @test isapprox(tidal.v(x0, y0, 0.0, 0.0), expected_v; atol = 1e-12)
+    end
+
+    @testset "Extended Tidal Frequencies & Astronomical Node Factors" begin
+        omega_k2 = get_tidal_frequency(:K2)
+        omega_m4 = get_tidal_frequency(:M4)
+        @test isfinite(omega_k2) && omega_k2 > 0.0
+        @test isapprox(omega_k2, 1.4584231720055495e-4; atol = 1e-14)
+        @test isapprox(omega_k2, 2.0 * get_tidal_frequency(:K1); rtol = 1e-14)
+        @test isfinite(omega_m4) && omega_m4 > 0.0
+        @test isapprox(omega_m4, 2.0 * get_tidal_frequency(:M2); rtol = 1e-14)
+
+        t_ref = TethysFlow.Dates.DateTime(2024, 6, 1, 0, 0, 0)
+        corr = astronomical_tide_correction(:M2, t_ref)
+        @test isfinite(corr.f) && corr.f > 0.0
+        @test isfinite(corr.u)
+        @test isfinite(corr.phase)
     end
 end

@@ -14,7 +14,7 @@ using Tethys
     animate_hydrodynamic_field(
         hydrodynamics::Any;
         variable::Symbol = :speed,
-        depth::Union{Nothing, Real} = nothing,
+        depth::Union{Nothing, Real, Symbol} = nothing,
         depth_level::Union{Nothing, Int} = nothing,
         time_indices::Union{Nothing, AbstractVector{Int}} = nothing,
         time_seconds_range::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
@@ -85,7 +85,7 @@ t_m = t_0 + m \\cdot \\Delta t_{\\text{frame}}, \\quad
 function animate_hydrodynamic_field(
     hydrodynamics::Any;
     variable::Symbol = :speed,
-    depth::Union{Nothing, Real} = nothing,
+    depth::Union{Nothing, Real, Symbol} = nothing,
     depth_level::Union{Nothing, Int} = nothing,
     time_indices::Union{Nothing, AbstractVector{Int}} = nothing,
     time_seconds_range::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
@@ -98,28 +98,33 @@ function animate_hydrodynamic_field(
     quiver_stride::Int = 3,
     colormap::Union{Nothing, Symbol} = nothing,
     show_trajectories::Bool = false,
-    domain_lon::Tuple{<:Real, <:Real} = (-68.0, -57.0),
-    domain_lat::Tuple{<:Real, <:Real} = (42.0, 47.0),
+    domain_lon::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
+    domain_lat::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
     coastline::Union{Nothing, AbstractVector{<:NamedTuple}} = nothing
 )::String
     mkpath(dirname(output_path))
+    dlon_arg = something(domain_lon, (-68.0, -57.0))
+    dlat_arg = something(domain_lat, (42.0, 47.0))
 
-    # 1. Extract initial reference snapshot to query grid dimensions and time series
+    # Initial reference snapshot for grid dimensions and time series
+    is_bottom = depth === :bottom
+    query_depth = depth isa Symbol ? nothing : depth
     hydro_init = extract_hydrodynamic_dataset(
         hydrodynamics;
-        depth = depth,
+        depth = query_depth,
         depth_level = depth_level,
         time_index = 1,
-        domain_lon = domain_lon,
-        domain_lat = domain_lat,
+        domain_lon = dlon_arg,
+        domain_lat = dlat_arg,
         coastline = coastline
     )
     lons = hydro_init.lons
     lats = hydro_init.lats
     depth_m = hydro_init.depth_m
+    depth_label = is_bottom ? "bottom" : "$(depth_m) m"
     avail_times = hydro_init.times
 
-    # 2. Determine frame schedule
+    # Frame schedule
     is_multi_snapshot = length(avail_times) > 1
     frame_indices = if is_multi_snapshot
         raw_idx = isnothing(time_indices) ? (1:length(avail_times)) : time_indices
@@ -136,15 +141,17 @@ function animate_hydrodynamic_field(
     end
     total_frames = length(frame_indices)
 
-    # 3. Resolve initial frame data and setup CairoMakie Observables
-    val_mat_init, def_cmap, unit_label = resolve_hydrodynamic_frame_data(hydro_init, variable)
+    # Initial frame data and CairoMakie observables
+    val_mat_init, def_cmap, unit_label = resolve_hydrodynamic_frame_data(
+        hydro_init, variable; bottom = is_bottom
+    )
     chosen_cmap = something(colormap, def_cmap)
 
     mat_obs = Observable(val_mat_init)
     t_hr_init = round(hydro_init.time_seconds / 3600.0, digits = 1)
     default_title = isnothing(title) ?
-        "Hydrodynamic $(unit_label) [Depth: $(depth_m) m | t = $(t_hr_init) h]" :
-        "$(title) [Depth: $(depth_m) m | t = $(t_hr_init) h]"
+        "Hydrodynamic $(unit_label) [Depth: $(depth_label) | t = $(t_hr_init) h]" :
+        "$(title) [Depth: $(depth_label) | t = $(t_hr_init) h]"
     title_obs = Observable(default_title)
 
     # Particle coordinates Observables
@@ -156,13 +163,15 @@ function animate_hydrodynamic_field(
     if do_overlay_particles
         t_idx_p = argmin(abs.(trajectories.times .- hydro_init.time_seconds))
         alive_mask = hasproperty(trajectories, :alive) ?
-            (trajectories.alive[:, t_idx_p] .== true) :
+            (ndims(trajectories.alive) == 1 ?
+                (trajectories.alive .== true) :
+                (trajectories.alive[:, t_idx_p] .== true)) :
             trues(size(trajectories.lons, 1))
         p_x_obs[] = Float64.(trajectories.lons[alive_mask, t_idx_p])
         p_y_obs[] = Float64.(trajectories.lats[alive_mask, t_idx_p])
     end
 
-    # 4. Construct CairoMakie Figure
+    # CairoMakie figure layout
     fig = Figure(size = (1080, 780), fontsize = 13)
     ax = Axis(
         fig[1, 1],
@@ -171,10 +180,15 @@ function animate_hydrodynamic_field(
         ylabel = "Latitude (°N)"
     )
 
-    hm = heatmap!(ax, lons, lats, mat_obs, colormap = chosen_cmap)
+    hm = heatmap!(
+        ax, lons, lats, mat_obs;
+        colormap = chosen_cmap,
+        colorrange = _field_colorrange(mat_obs[]),
+        nan_color = :transparent
+    )
     Colorbar(fig[1, 2], hm, label = unit_label)
-    xlims!(ax, domain_lon...)
-    ylims!(ax, domain_lat...)
+    xlims!(ax, something(domain_lon, extrema(lons))...)
+    ylims!(ax, something(domain_lat, extrema(lats))...)
 
     # Optional background bathymetry contours
     if !isnothing(bathymetry_data) && hasproperty(bathymetry_data, :elevation)
@@ -205,89 +219,100 @@ function animate_hydrodynamic_field(
         axislegend(ax, position = :rt)
     end
 
-    # 5. Record animation frames
+    # Record animation frames
+    function update_frame!(frame_step::Int)
+        curr_hydro = if is_multi_snapshot
+            extract_hydrodynamic_dataset(
+                hydrodynamics;
+                depth = query_depth,
+                depth_level = depth_level,
+                time_index = frame_indices[frame_step],
+                domain_lon = dlon_arg,
+                domain_lat = dlat_arg,
+                coastline = coastline
+            )
+        else
+            extract_hydrodynamic_dataset(
+                hydrodynamics;
+                depth = query_depth,
+                depth_level = depth_level,
+                time_seconds = frame_indices[frame_step],
+                domain_lon = dlon_arg,
+                domain_lat = dlat_arg,
+                coastline = coastline
+            )
+        end
+
+        new_val_mat, _, _ = resolve_hydrodynamic_frame_data(
+            curr_hydro, variable; bottom = is_bottom
+        )
+        frame_t_sec = is_multi_snapshot ? curr_hydro.time_seconds :
+                      Float64(frame_indices[frame_step])
+
+        if !is_multi_snapshot && total_frames > 1
+            # Synthesize M2 tidal advection and diurnal thermal cycle for single static snapshot
+            omega_m2 = 2π / 44712.0
+            omega_day = 2π / 86400.0
+            k_idx = curr_hydro.depth_index
+            u_slice = curr_hydro.u[:, :, k_idx]
+            v_slice = curr_hydro.v[:, :, k_idx]
+
+            mean_lat = isempty(lats) ? 44.5 : mean(lats)
+            is_planar = maximum(abs, lons) > 360.0 || maximum(abs, lats) > 90.0
+            lon_span = abs(lons[end] - lons[1])
+            lat_span = abs(lats[end] - lats[1])
+            dx_m = lon_span > 0 ?
+                (is_planar ? lon_span / length(lons) : (lon_span * 111000.0 * cosd(mean_lat)) / length(lons)) : 2500.0
+            dy_m = lat_span > 0 ?
+                (is_planar ? lat_span / length(lats) : (lat_span * 111000.0) / length(lats)) : 2500.0
+
+            nx_mat, ny_mat = size(new_val_mat)
+            dval_dx = zeros(nx_mat, ny_mat)
+            dval_dy = zeros(nx_mat, ny_mat)
+            for j in 1:ny_mat, i in 1:nx_mat
+                ip = min(nx_mat, i + 1)
+                im = max(1, i - 1)
+                jp = min(ny_mat, j + 1)
+                jm = max(1, j - 1)
+                if !isnan(new_val_mat[ip, j]) && !isnan(new_val_mat[im, j])
+                    dval_dx[i, j] = (new_val_mat[ip, j] - new_val_mat[im, j]) / (2 * dx_m)
+                end
+                if !isnan(new_val_mat[i, jp]) && !isnan(new_val_mat[i, jm])
+                    dval_dy[i, j] = (new_val_mat[i, jp] - new_val_mat[i, jm]) / (2 * dy_m)
+                end
+            end
+
+            disp_x = (u_slice ./ omega_m2) .* sin(omega_m2 * frame_t_sec)
+            disp_y = (v_slice ./ omega_m2) .* (1.0 - cos(omega_m2 * frame_t_sec))
+            adv_pert = -disp_x .* dval_dx .- disp_y .* dval_dy
+            diurnal_amp = variable in (:temperature, :T, :temp) ? 0.35 :
+                          (variable in (:speed, :advection) ? 5.0 : 0.0)
+            diurnal_pert = diurnal_amp * sin(omega_day * frame_t_sec)
+            new_val_mat = new_val_mat .+ adv_pert .+ diurnal_pert
+        end
+
+        mat_obs[] = new_val_mat
+        t_hr = round(frame_t_sec / 3600.0, digits = 1)
+        title_obs[] = isnothing(title) ?
+            "Hydrodynamic $(unit_label) [Depth: $(depth_label) | t = $(t_hr) h]" :
+            "$(title) [Depth: $(depth_label) | t = $(t_hr) h]"
+
+        if do_overlay_particles
+            t_p = argmin(abs.(trajectories.times .- curr_hydro.time_seconds))
+            a_mask = hasproperty(trajectories, :alive) ?
+                (ndims(trajectories.alive) == 1 ?
+                    (trajectories.alive .== true) :
+                    (trajectories.alive[:, t_p] .== true)) :
+                trues(size(trajectories.lons, 1))
+            p_x_obs[] = Float64.(trajectories.lons[a_mask, t_p])
+            p_y_obs[] = Float64.(trajectories.lats[a_mask, t_p])
+        end
+    end
+
     println("Recording hydrodynamic $(variable) animation ($(total_frames) frames @ $(framerate) fps)...")
     try
         record(fig, output_path, 1:total_frames; framerate = framerate) do frame_step
-            curr_hydro = if is_multi_snapshot
-                extract_hydrodynamic_dataset(
-                    hydrodynamics;
-                    depth = depth,
-                    depth_level = depth_level,
-                    time_index = frame_indices[frame_step],
-                    domain_lon = domain_lon,
-                    domain_lat = domain_lat,
-        coastline = coastline
-                )
-            else
-                extract_hydrodynamic_dataset(
-                    hydrodynamics;
-                    depth = depth,
-                    depth_level = depth_level,
-                    time_seconds = frame_indices[frame_step],
-                    domain_lon = domain_lon,
-                    domain_lat = domain_lat,
-        coastline = coastline
-                )
-            end
-
-            new_val_mat, _, _ = resolve_hydrodynamic_frame_data(curr_hydro, variable)
-            frame_t_sec = is_multi_snapshot ? curr_hydro.time_seconds :
-                          Float64(frame_indices[frame_step])
-
-            if !is_multi_snapshot && total_frames > 1
-                # Synthesize M2 tidal advection and diurnal thermal cycle for single static snapshot
-                omega_m2 = 2π / 44712.0
-                omega_day = 2π / 86400.0
-                k_idx = curr_hydro.depth_index
-                u_slice = curr_hydro.u[:, :, k_idx]
-                v_slice = curr_hydro.v[:, :, k_idx]
-
-                mean_lat = isempty(lats) ? 44.5 : mean(lats)
-                lon_span_deg = abs(lons[end] - lons[1])
-                lat_span_deg = abs(lats[end] - lats[1])
-                dx_m = lon_span_deg > 0 ? (lon_span_deg * 111000.0 * cosd(mean_lat)) / length(lons) : 2500.0
-                dy_m = lat_span_deg > 0 ? (lat_span_deg * 111000.0) / length(lats) : 2500.0
-
-                nx_mat, ny_mat = size(new_val_mat)
-                dval_dx = zeros(nx_mat, ny_mat)
-                dval_dy = zeros(nx_mat, ny_mat)
-                for j in 1:ny_mat, i in 1:nx_mat
-                    ip = min(nx_mat, i + 1)
-                    im = max(1, i - 1)
-                    jp = min(ny_mat, j + 1)
-                    jm = max(1, j - 1)
-                    if !isnan(new_val_mat[ip, j]) && !isnan(new_val_mat[im, j])
-                        dval_dx[i, j] = (new_val_mat[ip, j] - new_val_mat[im, j]) / (2 * dx_m)
-                    end
-                    if !isnan(new_val_mat[i, jp]) && !isnan(new_val_mat[i, jm])
-                        dval_dy[i, j] = (new_val_mat[i, jp] - new_val_mat[i, jm]) / (2 * dy_m)
-                    end
-                end
-
-                disp_x = (u_slice ./ omega_m2) .* sin(omega_m2 * frame_t_sec)
-                disp_y = (v_slice ./ omega_m2) .* (1.0 - cos(omega_m2 * frame_t_sec))
-                adv_pert = -disp_x .* dval_dx .- disp_y .* dval_dy
-                diurnal_amp = variable in (:temperature, :T, :temp) ? 0.35 :
-                              (variable in (:speed, :advection) ? 5.0 : 0.0)
-                diurnal_pert = diurnal_amp * sin(omega_day * frame_t_sec)
-                new_val_mat = new_val_mat .+ adv_pert .+ diurnal_pert
-            end
-
-            mat_obs[] = new_val_mat
-            t_hr = round(frame_t_sec / 3600.0, digits = 1)
-            title_obs[] = isnothing(title) ?
-                "Hydrodynamic $(unit_label) [Depth: $(depth_m) m | t = $(t_hr) h]" :
-                "$(title) [Depth: $(depth_m) m | t = $(t_hr) h]"
-
-            if do_overlay_particles
-                t_p = argmin(abs.(trajectories.times .- curr_hydro.time_seconds))
-                a_mask = hasproperty(trajectories, :alive) ?
-                    (trajectories.alive[:, t_p] .== true) :
-                    trues(size(trajectories.lons, 1))
-                p_x_obs[] = Float64.(trajectories.lons[a_mask, t_p])
-                p_y_obs[] = Float64.(trajectories.lats[a_mask, t_p])
-            end
+            update_frame!(frame_step)
         end
         println("Successfully exported hydrodynamic animation to: $(output_path)")
     catch err
@@ -296,7 +321,8 @@ function animate_hydrodynamic_field(
             replace(output_path, ".mp4" => ".gif") :
             replace(output_path, ".gif" => ".mp4")
         try
-            record(fig, fallback_path, 1:min(5, total_frames); framerate = framerate) do s
+            record(fig, fallback_path, 1:min(5, total_frames); framerate = framerate) do frame_step
+                update_frame!(frame_step)
             end
             println("Exported fallback animation to: $(fallback_path)")
             return fallback_path
@@ -311,7 +337,7 @@ end
 """
     animate_hydrodynamic_dashboard(
         hydrodynamics::Any;
-        depth::Union{Nothing, Real} = nothing,
+        depth::Union{Nothing, Real, Symbol} = nothing,
         depth_level::Union{Nothing, Int} = nothing,
         time_indices::Union{Nothing, AbstractVector{Int}} = nothing,
         time_seconds_range::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
@@ -355,7 +381,7 @@ Render a synchronized 4-panel hydrodynamic simulation dashboard animation:
 """
 function animate_hydrodynamic_dashboard(
     hydrodynamics::Any;
-    depth::Union{Nothing, Real} = nothing,
+    depth::Union{Nothing, Real, Symbol} = nothing,
     depth_level::Union{Nothing, Int} = nothing,
     time_indices::Union{Nothing, AbstractVector{Int}} = nothing,
     time_seconds_range::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
@@ -367,20 +393,23 @@ function animate_hydrodynamic_dashboard(
     output_path::AbstractString = "outputs/hydrodynamic_dashboard.mp4",
     framerate::Int = 10,
     show_trajectories::Bool = false,
-    domain_lon::Tuple{<:Real, <:Real} = (-68.0, -57.0),
-    domain_lat::Tuple{<:Real, <:Real} = (42.0, 47.0),
+    domain_lon::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
+    domain_lat::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
     coastline::Union{Nothing, AbstractVector{<:NamedTuple}} = nothing
 )::String
     mkpath(dirname(output_path))
+    dlon_arg = something(domain_lon, (-68.0, -57.0))
+    dlat_arg = something(domain_lat, (42.0, 47.0))
 
-    # 1. Initial snapshot
+    is_bottom = depth === :bottom
+    query_depth = depth isa Symbol ? nothing : depth
     hydro_init = extract_hydrodynamic_dataset(
         hydrodynamics;
-        depth = depth,
+        depth = query_depth,
         depth_level = depth_level,
         time_index = 1,
-        domain_lon = domain_lon,
-        domain_lat = domain_lat,
+        domain_lon = dlon_arg,
+        domain_lat = dlat_arg,
         coastline = coastline
     )
     lons = hydro_init.lons
@@ -391,7 +420,7 @@ function animate_hydrodynamic_dashboard(
     avail_times = hydro_init.times
     nx, ny, nz = length(lons), length(lats), length(depths)
 
-    # 2. Frame schedule
+    # Frame schedule
     is_multi_snapshot = length(avail_times) > 1
     frame_indices = if is_multi_snapshot
         raw_idx = isnothing(time_indices) ? (1:length(avail_times)) : time_indices
@@ -407,20 +436,29 @@ function animate_hydrodynamic_dashboard(
     end
     total_frames = length(frame_indices)
 
-    # 3. Observables for 4 panels
+    has_bathy_init = !isnothing(hydro_init.bathymetry) && size(hydro_init.bathymetry) == (nx, ny)
+    spd_init = copy(Float64.(hydro_init.speed[:, :, k_sel] .* 100.0))
+    vort_init = copy(Float64.(hydro_init.vorticity[:, :] .* 100000.0))
+    if has_bathy_init
+        mask_bathy!(spd_init, hydro_init.bathymetry, k_sel; z_val = depths[k_sel])
+        mask_bathy!(vort_init, hydro_init.bathymetry, k_sel; z_val = 0.0)
+    end
     # Panel 1: Current Speed (3-D field sliced to selected depth)
-    spd_obs = Observable(Float64.(hydro_init.speed[:, :, k_sel] .* 100.0))
+    spd_obs = Observable(spd_init)
     # Panel 2: Vorticity (2-D surface field, computed at level 1)
-    vort_obs = Observable(Float64.(hydro_init.vorticity[:, :] .* 100000.0))
+    vort_obs = Observable(vort_init)
     # Panel 3: Temperature Section along section_lat
     j_sec = argmin(abs.(lats .- Float64(section_lat)))
     sec_init = zeros(Float64, nx, nz)
     for i in 1:nx, k in 1:nz
-        sec_init[i, k] = depths[k] < hydro_init.bathymetry[i, j_sec] ? NaN : hydro_init.temperature[i, j_sec, k]
+        sec_init[i, k] = (has_bathy_init && depths[k] < hydro_init.bathymetry[i, j_sec]) ?
+            NaN : hydro_init.temperature[i, j_sec, k]
     end
     sec_obs = Observable(sec_init)
     # Panel 4: Elevation SSH
-    elev_obs = Observable(Float64.(hydro_init.elevation .* 100.0))
+    elev_init = isnothing(hydro_init.elevation) ? fill(NaN, nx, ny) : copy(Float64.(hydro_init.elevation .* 100.0))
+    has_bathy_init && mask_bathy!(elev_init, hydro_init.bathymetry, k_sel; z_val = 0.0)
+    elev_obs = Observable(elev_init)
 
     # Header title
     t_hr_init = round(hydro_init.time_seconds / 3600.0, digits = 1)
@@ -437,21 +475,27 @@ function animate_hydrodynamic_dashboard(
 
     if do_overlay
         t_p0 = argmin(abs.(trajectories.times .- hydro_init.time_seconds))
-        # alive is Vector{Bool} (per-particle), not a matrix
         mask0 = hasproperty(trajectories, :alive) ?
-            (trajectories.alive .== true) :
+            (ndims(trajectories.alive) == 1 ?
+                (trajectories.alive .== true) :
+                (trajectories.alive[:, t_p0] .== true)) :
             trues(size(trajectories.lons, 1))
         p_x_obs[] = Float64.(trajectories.lons[mask0, t_p0])
         p_y_obs[] = Float64.(trajectories.lats[mask0, t_p0])
     end
 
-    # 4. Construct 4-Panel CairoMakie Figure
+    # 4-panel CairoMakie figure layout
     fig = Figure(size = (1520, 960), fontsize = 12)
     Label(fig[1, 1:4], hdr_obs, fontsize = 17, font = :bold)
 
     # Panel 1: Current Speed
     ax1 = Axis(fig[2, 1], title = "Horizontal Current Speed |u_h| (cm s⁻¹)", xlabel = "Lon (°E)", ylabel = "Lat (°N)")
-    hm1 = heatmap!(ax1, lons, lats, spd_obs, colormap = :viridis)
+    hm1 = heatmap!(
+        ax1, lons, lats, spd_obs;
+        colormap = :viridis,
+        colorrange = _field_colorrange(spd_obs[]),
+        nan_color = :transparent
+    )
     Colorbar(fig[2, 2], hm1, label = "Speed (cm s⁻¹)")
 
     if !isnothing(bathymetry_data) && hasproperty(bathymetry_data, :elevation)
@@ -471,48 +515,63 @@ function animate_hydrodynamic_dashboard(
 
     # Panel 2: Relative Vorticity
     ax2 = Axis(fig[2, 3], title = "Vertical Relative Vorticity ζ (10⁻⁵ s⁻¹)", xlabel = "Lon (°E)", ylabel = "Lat (°N)")
-    hm2 = heatmap!(ax2, lons, lats, vort_obs, colormap = :balance)
+    hm2 = heatmap!(
+        ax2, lons, lats, vort_obs;
+        colormap = :balance,
+        colorrange = _field_colorrange(vort_obs[]),
+        nan_color = :transparent
+    )
     Colorbar(fig[2, 4], hm2, label = "Vorticity ζ (10⁻⁵ s⁻¹)")
 
     # Panel 3: Temperature Cross-Section along section_lat
     ax3 = Axis(fig[3, 1], title = "Zonal Temperature Section T(x, z) at $(round(lats[j_sec], digits=2))°N", xlabel = "Lon (°E)", ylabel = "Depth (m)")
-    hm3 = heatmap!(ax3, lons, depths, sec_obs, colormap = :thermal)
+    hm3 = heatmap!(
+        ax3, lons, depths, sec_obs;
+        colormap = :thermal,
+        colorrange = _field_colorrange(sec_obs[]),
+        nan_color = :transparent
+    )
     Colorbar(fig[3, 2], hm3, label = "Temp (°C)")
 
     # Panel 4: Sea Surface Elevation η
     ax4 = Axis(fig[3, 3], title = "Sea Surface Elevation η (cm) [Tides & Setup]", xlabel = "Lon (°E)", ylabel = "Lat (°N)")
-    hm4 = heatmap!(ax4, lons, lats, elev_obs, colormap = :delta)
+    hm4 = heatmap!(
+        ax4, lons, lats, elev_obs;
+        colormap = :delta,
+        colorrange = _field_colorrange(elev_obs[]),
+        nan_color = :transparent
+    )
     Colorbar(fig[3, 4], hm4, label = "Elevation (cm)")
 
     for ax in (ax1, ax2, ax4)
-        xlims!(ax, domain_lon...)
-        ylims!(ax, domain_lat...)
+        xlims!(ax, something(domain_lon, extrema(lons))...)
+        ylims!(ax, something(domain_lat, extrema(lats))...)
     end
-    xlims!(ax3, domain_lon...)
+    xlims!(ax3, something(domain_lon, extrema(lons))...)
 
-    # 5. Record animation frames
+    # Record animation frames
     println("Recording 4-panel hydrodynamic dashboard ($(total_frames) frames @ $(framerate) fps)...")
     try
         record(fig, output_path, 1:total_frames; framerate = framerate) do frame_step
             curr_hydro = if is_multi_snapshot
                 extract_hydrodynamic_dataset(
                     hydrodynamics;
-                    depth = depth,
+                    depth = query_depth,
                     depth_level = depth_level,
                     time_index = frame_indices[frame_step],
-                    domain_lon = domain_lon,
-                    domain_lat = domain_lat,
-        coastline = coastline
+                    domain_lon = dlon_arg,
+                    domain_lat = dlat_arg,
+                    coastline = coastline
                 )
             else
                 extract_hydrodynamic_dataset(
                     hydrodynamics;
-                    depth = depth,
+                    depth = query_depth,
                     depth_level = depth_level,
                     time_seconds = frame_indices[frame_step],
-                    domain_lon = domain_lon,
-                    domain_lat = domain_lat,
-        coastline = coastline
+                    domain_lon = dlon_arg,
+                    domain_lat = dlat_arg,
+                    coastline = coastline
                 )
             end
 
@@ -521,27 +580,39 @@ function animate_hydrodynamic_dashboard(
                 "Hydrodynamic Flow & Larval Transport Dashboard | Depth: $(depth_m) m | Time: $(t_hr) h" :
                 "$(title) | Depth: $(depth_m) m | Time: $(t_hr) h"
 
+            has_bathy_curr = !isnothing(curr_hydro.bathymetry)
+
             # Update Panel 1
-            spd_obs[] = Float64.(curr_hydro.speed[:, :, k_sel] .* 100.0)
+            spd_curr = Float64.(curr_hydro.speed[:, :, k_sel] .* 100.0)
+            has_bathy_curr && mask_bathy!(spd_curr, curr_hydro.bathymetry, k_sel; z_val = depth_m)
+            spd_obs[] = spd_curr
 
             # Update Panel 2 — vorticity is 2-D (nx, ny), no depth index
-            vort_obs[] = Float64.(curr_hydro.vorticity[:, :] .* 100000.0)
+            vort_curr = Float64.(curr_hydro.vorticity[:, :] .* 100000.0)
+            has_bathy_curr && mask_bathy!(vort_curr, curr_hydro.bathymetry, k_sel; z_val = 0.0)
+            vort_obs[] = vort_curr
 
             # Update Panel 3
             new_sec = zeros(Float64, nx, nz)
             for i in 1:nx, k in 1:nz
-                new_sec[i, k] = depths[k] < curr_hydro.bathymetry[i, j_sec] ? NaN : curr_hydro.temperature[i, j_sec, k]
+                b_val = has_bathy_curr ? curr_hydro.bathymetry[i, j_sec] : -Inf
+                new_sec[i, k] = (has_bathy_curr && (b_val >= 0.0 || depths[k] < b_val)) ?
+                    NaN : curr_hydro.temperature[i, j_sec, k]
             end
             sec_obs[] = new_sec
 
             # Update Panel 4
-            elev_obs[] = Float64.(curr_hydro.elevation .* 100.0)
+            elev_curr = isnothing(curr_hydro.elevation) ?
+                fill(NaN, nx, ny) : Float64.(curr_hydro.elevation .* 100.0)
+            has_bathy_curr && mask_bathy!(elev_curr, curr_hydro.bathymetry, k_sel; z_val = 0.0)
+            elev_obs[] = elev_curr
 
-            # Update Particles — alive is Vector{Bool}, not a matrix
             if do_overlay
                 t_p = argmin(abs.(trajectories.times .- curr_hydro.time_seconds))
                 a_mask = hasproperty(trajectories, :alive) ?
-                    (trajectories.alive .== true) :
+                    (ndims(trajectories.alive) == 1 ?
+                        (trajectories.alive .== true) :
+                        (trajectories.alive[:, t_p] .== true)) :
                     trues(size(trajectories.lons, 1))
                 p_x_obs[] = Float64.(trajectories.lons[a_mask, t_p])
                 p_y_obs[] = Float64.(trajectories.lats[a_mask, t_p])
@@ -596,8 +667,8 @@ function animate_variable(
     title::Union{Nothing, AbstractString} = nothing,
     output_path::AbstractString = "outputs/variable_animation.gif",
     framerate::Int = 4,
-    domain_lon::Tuple{<:Real, <:Real} = (-68.0, -57.0),
-    domain_lat::Tuple{<:Real, <:Real} = (42.0, 47.5),
+    domain_lon::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
+    domain_lat::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
     coastline::Union{Nothing, AbstractVector{<:NamedTuple}} = nothing
 )::String
     # A path that names neither a run store nor a file is not animated. The figure layer's
@@ -614,11 +685,24 @@ function animate_variable(
 
     # The depth is resolved from the source, not from a constant: a run's vertical grid is its
     # own, and the surface level of one is not that of another.
-    if isnothing(depth_level) && depth == :surface
+    if depth === :bottom
+        kw_bot = (variable = variable,
+                  title = something(title, "Hydrodynamic $(variable) at bottom"),
+                  output_path = output_path,
+                  framerate = framerate,
+                  domain_lon = domain_lon,
+                  domain_lat = domain_lat,
+                  coastline = coastline)
+        return animate_hydrodynamic_field(source; depth = :bottom, kw_bot...)
+    elseif depth isa Symbol
         depths = collect(Float64, _animation_depths(source))
-        z = depths[argmin(abs.(depths))]
+        if depth === :surface
+            z = depths[argmin(abs.(depths))]
+        else
+            throw(ArgumentError("Unsupported symbolic depth $(repr(depth)); expected :surface, :bottom, or a Real"))
+        end
     else
-        z = depth == :surface ? -1.0 : Float64(depth)
+        z = Float64(depth)
     end
 
     kw = (variable = variable,
@@ -640,15 +724,20 @@ end
 const _ANIMATION_SOURCE_FIELDS = Dict{Symbol, Tuple{Vararg{Symbol}}}(
     :temperature => (:temperature, :T, :temp, :theta),
     :salinity => (:salinity, :S, :sal),
-    :speed => (:u, :u_velocity, :u_mean),
-    :current => (:u, :u_velocity, :u_mean),
-    :velocity => (:u, :u_velocity, :u_mean),
-    :advection => (:u, :u_velocity, :u_mean),
+    :speed => (:u, :v, :u_velocity, :v_velocity, :u_mean, :v_mean),
+    :current => (:u, :v, :u_velocity, :v_velocity, :u_mean, :v_mean),
+    :velocity => (:u, :v, :u_velocity, :v_velocity, :u_mean, :v_mean),
+    :advection => (:u, :v, :u_velocity, :v_velocity, :u_mean, :v_mean),
     :u_h => (:u, :u_velocity, :u_mean),
     :w => (:w, :w_velocity),
-    :vorticity => (:u, :u_velocity, :u_mean),
-    :density => (:temperature, :T, :temp, :salinity, :S, :sal),
-    :stratification => (:temperature, :T, :temp, :salinity, :S, :sal)
+    :vorticity => (:u, :v, :u_velocity, :v_velocity, :u_mean, :v_mean),
+    :elevation => (:elevation, :eta),
+    :density => (:density, :rho, :temperature, :T, :temp, :salinity, :S, :sal),
+    :stratification => (
+        :stratification, :N2, :temperature, :T, :temp, :salinity, :S, :sal
+    ),
+    :diffusion => (:diffusion, :diffusivity, :kappa, :κ),
+    :viscosity => (:viscosity, :nu, :ν)
 )
 
 """
@@ -704,10 +793,14 @@ function _animation_source(hydrodynamics, variable::Symbol, frames::Int)
     isnothing(store) && return hydrodynamics
 
     ds = Tethys.load_dataset(store; backend = :zarr)
-    lons = collect(Float64, ds.dims[:lon].coords)
-    lats = collect(Float64, ds.dims[:lat].coords)
+    x_dim = haskey(ds.dims, :lon) ? :lon : :x
+    y_dim = haskey(ds.dims, :lat) ? :lat : :y
+    lons = collect(Float64, ds.dims[x_dim].coords)
+    lats = collect(Float64, ds.dims[y_dim].coords)
     depths = collect(Float64, ds.dims[:depth].coords)
-    times = collect(Float64, ds.coords[:time].data)
+    n_written = store_interval_count(store)
+    raw_times = collect(Float64, ds.coords[:time].data)
+    times = n_written > 0 && n_written <= length(raw_times) ? raw_times[1:n_written] : raw_times
     fields = collect(keys(ds.variables))
 
     wanted = String[]
@@ -720,23 +813,43 @@ function _animation_source(hydrodynamics, variable::Symbol, frames::Int)
         "$(fields); $(variable) needs $(get(_ANIMATION_SOURCE_FIELDS, variable, (variable,))).")
 
     keep = _decimated_indices(length(times), frames)
-    data = Dict{Symbol, Array{Float64, 4}}()
+    data = Dict{Symbol, Array{Float64}}()
     grid_shape = (length(lons), length(lats), length(depths))
     nt = length(times)
     for name in wanted
-        arr = Array{Float64, 4}(undef, grid_shape..., length(keep))
-        for (m, i) in enumerate(keep)
-            (1 <= i <= size(ds.variables[name].data, 4)) || error(
-                "Interval $(i) is declared by $(store)'s time axis but field $(name) has " *
-                "$(size(ds.variables[name].data, 4)) interval(s). The store and its time axis " *
-                "disagree.")
-            arr[:, :, :, m] = ds.variables[name].data[:, :, :, i]
+        raw_var = ds.variables[name].data
+        nd = ndims(raw_var)
+        if nd == 4
+            arr = Array{Float64, 4}(undef, grid_shape..., length(keep))
+            for (m, i) in enumerate(keep)
+                (1 <= i <= size(raw_var, 4)) || error(
+                    "Interval $(i) is declared by $(store)'s time axis but field $(name) has " *
+                    "$(size(raw_var, 4)) interval(s). The store and its time axis disagree.")
+                arr[:, :, :, m] = raw_var[:, :, :, i]
+            end
+            data[Symbol(name)] = arr
+        elseif nd == 3
+            arr = Array{Float64, 3}(undef, grid_shape[1], grid_shape[2], length(keep))
+            for (m, i) in enumerate(keep)
+                (1 <= i <= size(raw_var, 3)) || error(
+                    "Interval $(i) is declared by $(store)'s time axis but field $(name) has " *
+                    "$(size(raw_var, 3)) interval(s). The store and its time axis disagree.")
+                arr[:, :, m] = raw_var[:, :, i]
+            end
+            data[Symbol(name)] = arr
+        elseif nd == 2
+            data[Symbol(name)] = repeat(Float64.(raw_var), 1, 1, length(keep))
+        else
+            error("Unsupported array rank $(nd) for $(name) in $(store)")
         end
-        data[Symbol(name)] = arr
     end
 
+    bathy_mat = read_immersed_bathymetry(store; expected_size = (length(lons), length(lats)))
+    is_planar = (get(ds.attrs, "grid_type", "") == "planar_rectilinear") ||
+                (x_dim == :x && !haskey(ds.dims, :lon))
     pairs = Pair{Symbol, Any}[:lons => lons, :lats => lats, :depths => depths,
-                              :times => times[keep]]
+                              :times => times[keep], :bathymetry => bathy_mat,
+                              :is_planar => is_planar]
     append!(pairs, [Symbol(k) => v for (k, v) in data])
     return NamedTuple(Tuple(pairs))
 end

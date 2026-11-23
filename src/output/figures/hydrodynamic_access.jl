@@ -40,7 +40,8 @@ function resolve_depth_index(
         target_z = depth > 0 ? -Float64(depth) : Float64(depth)
         return argmin([abs(Float64(d) - target_z) for d in depths])
     elseif !isnothing(depth_level)
-        return clamp(depth_level, 1, nz)
+        (1 <= depth_level <= nz) || throw(BoundsError(depths, depth_level))
+        return Int(depth_level)
     else
         # The surface: the level nearest z = 0, whichever end of the axis it is on.
         return argmin([abs(Float64(d)) for d in depths])
@@ -67,7 +68,8 @@ function resolve_time_index(
     if !isnothing(time_seconds)
         return argmin([abs(Float64(t) - Float64(time_seconds)) for t in times])
     elseif !isnothing(time_index)
-        return clamp(time_index, 1, nt)
+        (1 <= time_index <= nt) || throw(BoundsError(times, time_index))
+        return Int(time_index)
     else
         return 1
     end
@@ -120,13 +122,14 @@ function compute_hydrodynamic_diagnostics(
     ν_closure::Real = 1e-2,
     κ_closure::Real = 1e-2,
     native_κ::Union{Nothing, AbstractArray{<:Real, 3}} = nothing,
-    native_ν::Union{Nothing, AbstractArray{<:Real, 3}} = nothing
+    native_ν::Union{Nothing, AbstractArray{<:Real, 3}} = nothing,
+    is_planar::Union{Nothing, Bool} = nothing
 )::NamedTuple
     nx = length(lons)
     ny = length(lats)
     nz = length(depths)
 
-    # 1. Seawater Density (Boussinesq linear equation of state)
+    # Seawater density (Boussinesq linear equation of state)
     rho0 = 1025.0
     alpha = 1.7e-4
     beta = 7.6e-4
@@ -148,30 +151,38 @@ function compute_hydrodynamic_diagnostics(
         end
     end
 
-    # 2. Stratification: N² and ∂S/∂z
+    # Stratification: N² and ∂S/∂z
     N2 = zeros(Float64, nx, ny, nz)
     dS_dz = zeros(Float64, nx, ny, nz)
     shear_sq = zeros(Float64, nx, ny, nz)
 
     for k in 1:nz
-        k_prev = max(1, k - 1)
-        k_next = min(nz, k + 1)
-        dz = Float64(depths[k_prev] - depths[k_next])
-        if abs(dz) < 1e-6
-            dz = 1.0
-        end
+        k_prev_nom = max(1, k - 1)
+        k_next_nom = min(nz, k + 1)
 
         for j in 1:ny, i in 1:nx
-            if !isnan(rho[i, j, k_prev]) && !isnan(rho[i, j, k_next])
-                # Depths are negative, depths[k_prev] > depths[k_next], so dz > 0
-                drho = rho[i, j, k_prev] - rho[i, j, k_next]
-                N2[i, j, k] = max(0.0, -(9.81 / rho0) * (drho / dz))
+            if isnan(rho[i, j, k])
+                N2[i, j, k] = NaN
+                dS_dz[i, j, k] = NaN
+                shear_sq[i, j, k] = NaN
+                continue
+            end
 
-                ds = isnothing(sal) ? 0.0 : Float64(sal[i, j, k_prev] - sal[i, j, k_next])
+            k_lo = (k > 1 && !isnan(rho[i, j, k_prev_nom])) ? k_prev_nom : k
+            k_hi = (k < nz && !isnan(rho[i, j, k_next_nom])) ? k_next_nom : k
+            dz = Float64(depths[k_hi] - depths[k_lo])
+
+            if k_hi > k_lo && abs(dz) >= 1e-6
+                # Depths ascend from negative bottom to 0 at surface, so dz > 0.
+                drho = rho[i, j, k_hi] - rho[i, j, k_lo]
+                N2[i, j, k] = -(9.81 / rho0) * (drho / dz)
+
+                ds = isnothing(sal) ? 0.0 :
+                    Float64(sal[i, j, k_hi] - sal[i, j, k_lo])
                 dS_dz[i, j, k] = ds / dz
 
-                du = Float64(u[i, j, k_prev] - u[i, j, k_next]) / dz
-                dv = Float64(v[i, j, k_prev] - v[i, j, k_next]) / dz
+                du = Float64(u[i, j, k_hi] - u[i, j, k_lo]) / dz
+                dv = Float64(v[i, j, k_hi] - v[i, j, k_lo]) / dz
                 shear_sq[i, j, k] = du^2 + dv^2
             else
                 N2[i, j, k] = NaN
@@ -181,13 +192,13 @@ function compute_hydrodynamic_diagnostics(
         end
     end
 
-    # 3. Turbulent eddy diffusivity & viscosity.
+    # Turbulent eddy diffusivity and viscosity.
     #
     # When the model published its own mixing fields (`native_κ` / `native_ν`) those are
     # authoritative and are used verbatim: with a `ScalarDiffusivity` closure they are the
     # exact constants the hydrodynamics advected with.
     #
-    # Only when they are absent do we fall back to a Richardson-number parameterization.
+    # Fall back to a Richardson-number parameterization only when these fields are absent.
     # That fallback is a *proxy*, not a model output, and is kept solely so legacy records
     # without native mixing remain plottable.
     diff = zeros(Float64, nx, ny, nz)
@@ -203,7 +214,7 @@ function compute_hydrodynamic_diagnostics(
             n2_val = N2[i, j, k]
             s2_val = shear_sq[i, j, k]
             if !isnan(n2_val) && !isnan(s2_val)
-                ri = max(0.0, n2_val / max(s2_val, 1e-7))
+                ri = n2_val / max(s2_val, 1e-7)
                 ri_arr[i, j, k] = ri
             else
                 ri_arr[i, j, k] = NaN
@@ -216,10 +227,9 @@ function compute_hydrodynamic_diagnostics(
                 visc[i, j, k] = isnothing(v_native) || isnan(v_native) ? NaN : Float64(v_native)
             else
                 if !isnan(n2_val) && !isnan(s2_val)
-                    k_eddy = 1e-5 + 1e-2 / ((1.0 + 5.0 * ri)^2) + surf_mix
-                    nu_eddy = 1e-4 + 1e-2 / ((1.0 + 5.0 * ri)^3) + surf_mix
-                    diff[i, j, k] = clamp(k_eddy, 1e-6, 0.05)
-                    visc[i, j, k] = clamp(nu_eddy, 1e-5, 0.05)
+                    ri_pos = max(0.0, ri_arr[i, j, k])
+                    diff[i, j, k] = 1e-5 + Float64(κ_closure) / ((1.0 + 5.0 * ri_pos)^2) + surf_mix
+                    visc[i, j, k] = 1e-4 + Float64(ν_closure) / ((1.0 + 5.0 * ri_pos)^3) + surf_mix
                 else
                     diff[i, j, k] = NaN
                     visc[i, j, k] = NaN
@@ -228,17 +238,21 @@ function compute_hydrodynamic_diagnostics(
         end
     end
 
-    # 4. Relative Vorticity ζ at surface level
-    vort = zeros(Float64, nx, ny)
+    # Relative vorticity ζ at surface level
+    k_surf = argmin(abs.(Float64.(depths)))
+    vort = fill(NaN, nx, ny)
+    planar_flag = something(is_planar, maximum(abs, lons) > 360.0 || maximum(abs, lats) > 90.0)
     r_earth = 6.371e6
     for j in 2:(ny - 1), i in 2:(nx - 1)
-        dx_m = r_earth * cosd(Float64(lats[j])) * deg2rad(Float64(lons[i + 1] - lons[i - 1]))
-        dy_m = r_earth * deg2rad(Float64(lats[j + 1] - lats[j - 1]))
-        if !isnan(v[i + 1, j, 1]) && !isnan(v[i - 1, j, 1]) &&
-           !isnan(u[i, j + 1, 1]) && !isnan(u[i, j - 1, 1]) &&
+        dx_m = planar_flag ? Float64(lons[i + 1] - lons[i - 1]) :
+               r_earth * cosd(Float64(lats[j])) * deg2rad(Float64(lons[i + 1] - lons[i - 1]))
+        dy_m = planar_flag ? Float64(lats[j + 1] - lats[j - 1]) :
+               r_earth * deg2rad(Float64(lats[j + 1] - lats[j - 1]))
+        if !isnan(v[i + 1, j, k_surf]) && !isnan(v[i - 1, j, k_surf]) &&
+           !isnan(u[i, j + 1, k_surf]) && !isnan(u[i, j - 1, k_surf]) &&
            dx_m > 0.0 && dy_m > 0.0
-            dv_dx = (Float64(v[i + 1, j, 1]) - Float64(v[i - 1, j, 1])) / dx_m
-            du_dy = (Float64(u[i, j + 1, 1]) - Float64(u[i, j - 1, 1])) / dy_m
+            dv_dx = (Float64(v[i + 1, j, k_surf]) - Float64(v[i - 1, j, k_surf])) / dx_m
+            du_dy = (Float64(u[i, j + 1, k_surf]) - Float64(u[i, j - 1, k_surf])) / dy_m
             vort[i, j] = dv_dx - du_dy
         else
             vort[i, j] = NaN
@@ -400,7 +414,12 @@ function _read_immersed_bathymetry_jld2(jld2_path::AbstractString)
             Hy = hasproperty(base, :Hy) ? base.Hy : 0
             Nx = hasproperty(base, :Nx) ? base.Nx : size(bh, 1) - 2 * Hx
             Ny = hasproperty(base, :Ny) ? base.Ny : size(bh, 2) - 2 * Hy
-            Array{Float64}(parent(bh.data)[Hx+1 : Hx+Nx, Hy+1 : Hy+Ny, 1])
+            raw_bh = parent(bh.data)
+            if ndims(raw_bh) >= 3
+                Array{Float64}(raw_bh[Hx+1 : Hx+Nx, Hy+1 : Hy+Ny, 1])
+            else
+                Array{Float64}(raw_bh[Hx+1 : Hx+Nx, Hy+1 : Hy+Ny])
+            end
         end
     catch
         nothing
@@ -412,7 +431,7 @@ end
 """
     resolve_bathymetry_for_plot(lons, lats; sources = (), fallback = nothing)
 
-Pick the first bathymetry source that actually describes a seafored, and normalise it.
+Pick the first bathymetry source that describes a seafloor, and normalise it.
 
 A field is accepted only if it is a matrix of the expected size containing at least one
 finite negative (submerged) value. A constant sentinel such as `fill(-150.0, ...)` carries
@@ -442,10 +461,8 @@ function resolve_bathymetry_for_plot(lons, lats; sources = (), fallback = nothin
             continue
         end
         size(mat) == expected || continue
-        all(isfinite, mat) || continue
-        # Must contain genuine submerged topography to be usable for masking.
-        minimum(mat) < 0.0 || continue
-        length(unique(mat)) > 1 || continue
+        # Must contain genuine submerged topography (land cells may be NaN).
+        any(x -> isfinite(x) && x < 0.0, mat) || continue
         return mat
     end
     return fallback
@@ -498,7 +515,7 @@ function resolve_land_mask_coastline(
                 String(coastline_path)
         ]
         for candidate in candidates
-            isfile(candidate) && return Tethys.load_coastline(candidate)
+            isfile(candidate) && return Tethys.load_coastline_polygons(candidate)
         end
     end
     return Tethys.SCOTIAN_SHELF_COASTLINE
@@ -606,7 +623,7 @@ function extract_hydrodynamic_dataset(
     t_depths = collect(Float64, target_depths)
     nz = length(t_depths)
 
-    # 1. JLD2 Simulation Output File
+    # JLD2 simulation output file
     if hydro_input isa AbstractString && isfile(hydro_input) && endswith(hydro_input, ".jld2")
         # Everything the do-block assigns must be declared `local` here: a do-block is its own
         # scope, and an undeclared name stays inside the closure. `native_κ_j` / `native_ν_j` were
@@ -740,27 +757,31 @@ function extract_hydrodynamic_dataset(
             raw_T = has_T ? Float64.(file["timeseries/T/$(key_sel)"]) : fill(4.5, Nx, Ny, Nz)
             T_j = if size(raw_T) == (Nx, Ny, Nz)
                 raw_T
-            elseif size(raw_T) >= (Nx + 2 * Hx, Ny + 2 * Hy, Nz + 2 * Hz)
+            elseif all(size(raw_T) .>= (Nx + 2 * Hx, Ny + 2 * Hy, Nz + 2 * Hz))
                 raw_T[i_c, j_c, k_c]
             else
                 raw_T[1:Nx, 1:Ny, 1:Nz]
             end
 
             has_S = haskey(file, "timeseries/S")
-            raw_S = has_S ? Float64.(file["timeseries/S/$(key_sel)"]) : fill(33.0, Nx, Ny, Nz)
-            S_j = if size(raw_S) == (Nx, Ny, Nz)
-                raw_S
-            elseif size(raw_S) >= (Nx + 2 * Hx, Ny + 2 * Hy, Nz + 2 * Hz)
-                raw_S[i_c, j_c, k_c]
+            S_j = if has_S
+                raw_S = Float64.(file["timeseries/S/$(key_sel)"])
+                if size(raw_S) == (Nx, Ny, Nz)
+                    raw_S
+                elseif all(size(raw_S) .>= (Nx + 2 * Hx, Ny + 2 * Hy, Nz + 2 * Hz))
+                    raw_S[i_c, j_c, k_c]
+                else
+                    raw_S[1:Nx, 1:Ny, 1:Nz]
+                end
             else
-                raw_S[1:Nx, 1:Ny, 1:Nz]
+                nothing
             end
 
             # De-stagger velocities to cell centers
             raw_u = Float64.(file["timeseries/u/$(key_sel)"])
             u_j = if size(raw_u) == (Nx, Ny, Nz)
                 raw_u
-            elseif size(raw_u) >= (Nx + 1 + 2 * Hx, Ny + 2 * Hy, Nz + 2 * Hz)
+            elseif all(size(raw_u) .>= (Nx + 1 + 2 * Hx, Ny + 2 * Hy, Nz + 2 * Hz))
                 u_face = raw_u[(1 + Hx):(Nx + 1 + Hx), j_c, k_c]
                 0.5 .* (u_face[1:Nx, :, :] .+ u_face[2:Nx + 1, :, :])
             elseif size(raw_u, 1) == Nx + 1
@@ -772,7 +793,7 @@ function extract_hydrodynamic_dataset(
             raw_v = Float64.(file["timeseries/v/$(key_sel)"])
             v_j = if size(raw_v) == (Nx, Ny, Nz)
                 raw_v
-            elseif size(raw_v) >= (Nx + 2 * Hx, Ny + 1 + 2 * Hy, Nz + 2 * Hz)
+            elseif all(size(raw_v) .>= (Nx + 2 * Hx, Ny + 1 + 2 * Hy, Nz + 2 * Hz))
                 v_face = raw_v[i_c, (1 + Hy):(Ny + 1 + Hy), k_c]
                 0.5 .* (v_face[:, 1:Ny, :] .+ v_face[:, 2:Ny + 1, :])
             elseif size(raw_v, 2) == Ny + 1
@@ -788,7 +809,7 @@ function extract_hydrodynamic_dataset(
                 raw_w = Float64.(file["timeseries/w/$(key_sel)"])
                 if size(raw_w) == (Nx, Ny, Nz)
                     raw_w
-                elseif size(raw_w) >= (Nx + 2 * Hx, Ny + 2 * Hy, Nz + 1 + 2 * Hz)
+                elseif all(size(raw_w) .>= (Nx + 2 * Hx, Ny + 2 * Hy, Nz + 1 + 2 * Hz))
                     w_face = raw_w[i_c, j_c, (1 + Hz):(Nz + 1 + Hz)]
                     0.5 .* (w_face[:, :, 1:Nz] .+ w_face[:, :, 2:Nz + 1])
                 elseif size(raw_w, 3) == Nz + 1
@@ -805,7 +826,7 @@ function extract_hydrodynamic_dataset(
                 raw_eta = Float64.(file["timeseries/η/$(key_sel)"])
                 if size(raw_eta) == (Nx, Ny)
                     raw_eta
-                elseif size(raw_eta) >= (Nx + 2 * Hx, Ny + 2 * Hy)
+                elseif all(size(raw_eta) .>= (Nx + 2 * Hx, Ny + 2 * Hy))
                     raw_eta[i_c, j_c]
                 else
                     raw_eta[1:Nx, 1:Ny]
@@ -848,9 +869,13 @@ function extract_hydrodynamic_dataset(
             end
         end
 
+        is_planar_j = !isnothing(ug) && (
+            (ug isa Oceananigans.Grids.RectilinearGrid) ||
+            (hasproperty(ug, :xᶜᵃᵃ) && !hasproperty(ug, :λᶜᵃᵃ))
+        )
         diag = compute_hydrodynamic_diagnostics(
             lons_j, lats_j, deps_j, u_j, v_j, w_j, T_j, S_j;
-            native_κ = native_κ_j, native_ν = native_ν_j
+            native_κ = native_κ_j, native_ν = native_ν_j, is_planar = is_planar_j
         )
         k_sel = resolve_depth_index(deps_j, depth, depth_level)
         sel_time = isempty(times_j) ? 0.0 : times_j[resolve_time_index(times_j, time_seconds, time_index)]
@@ -883,7 +908,7 @@ function extract_hydrodynamic_dataset(
         )
     end
 
-    # 2. Tethys store directory (hydrodynamics.zarr), the ocean half's deliverable
+    # Tethys Zarr store directory (hydrodynamics.zarr)
     #
     # This is the branch a current run uses. `run_segment_simulation` hands back the run's
     # output *directory*, so `hydro_input` arrives as that path; the store inside is the only
@@ -902,35 +927,60 @@ function extract_hydrodynamic_dataset(
             "The store at $(store) opens as a Tethys dataset with no variables. It was " *
             "written by an older writer that placed each interval in its own directory; " *
             "re-run the simulation to produce a Tethys store.")
-        lons_s = collect(Float64, ds.dims[:lon].coords)
-        lats_s = collect(Float64, ds.dims[:lat].coords)
+        x_dim = haskey(ds.dims, :lon) ? :lon : :x
+        y_dim = haskey(ds.dims, :lat) ? :lat : :y
+        lons_s = collect(Float64, ds.dims[x_dim].coords)
+        lats_s = collect(Float64, ds.dims[y_dim].coords)
         deps_s = collect(Float64, ds.dims[:depth].coords)
-        times_s = collect(Float64, ds.coords[:time].data)
-        nt = max(1, length(times_s))
-        m_sel = clamp(resolve_time_index(times_s, time_seconds, time_index), 1, nt)
+        n_written = store_interval_count(store)
+        raw_times = collect(Float64, ds.coords[:time].data)
+        times_s = n_written > 0 && n_written <= length(raw_times) ? raw_times[1:n_written] : raw_times
+        m_sel = isempty(times_s) ? 1 : resolve_time_index(times_s, time_seconds, time_index)
 
         # A field the store does not carry is `nothing` rather than a constant: the callback
         # writes u/v/w/T/S, and a store written before that carries no salinity, which
         # `compute_hydrodynamic_diagnostics` handles and the figures render as no data. A
         # value fabricated here would read as observed.
-        field(name) = haskey(ds.variables, name) ?
-                      Array{Float64}(ds.variables[name].data[:, :, :, m_sel]) : nothing
+        field(name) = if haskey(ds.variables, name)
+            arr = ds.variables[name].data
+            ndims(arr) == 4 ? Array{Float64}(arr[:, :, :, m_sel]) :
+            ndims(arr) == 3 ? Array{Float64}(arr[:, :, m_sel]) :
+            Array{Float64}(arr)
+        else
+            nothing
+        end
         shape = (length(lons_s), length(lats_s), length(deps_s))
         u_s = something(field("u"), fill(NaN, shape...))
         v_s = something(field("v"), fill(NaN, shape...))
         w_s = something(field("w"), fill(NaN, shape...))
         T_s = something(field("T"), fill(NaN, shape...))
         S_s = field("S")
+        native_κ_s = let k = field("kappa"); isnothing(k) ? field("diffusion") : k end
+        native_ν_s = let n = field("nu"); isnothing(n) ? field("viscosity") : n end
+        elev_raw = let e = field("eta"); isnothing(e) ? field("elevation") : e end
+        elev_s = if elev_raw === nothing
+            nothing
+        elseif ndims(elev_raw) == 3
+            elev_raw[:, :, end]
+        elseif ndims(elev_raw) == 2
+            elev_raw
+        else
+            nothing
+        end
 
         # The store's own seabed, on the store's own grid. The shape is known here, so a
         # seabed that does not match it is rejected rather than used to mask the wrong
         # cells.
         bathymetry_s = read_immersed_bathymetry(
             hydro_input; expected_size = (length(lons_s), length(lats_s)))
-        diag = compute_hydrodynamic_diagnostics(lons_s, lats_s, deps_s, u_s, v_s, w_s, T_s, S_s)
+        is_planar_s = haskey(ds.coords, :x) && !haskey(ds.coords, :lon)
+        diag = compute_hydrodynamic_diagnostics(
+            lons_s, lats_s, deps_s, u_s, v_s, w_s, T_s, S_s;
+            native_κ = native_κ_s, native_ν = native_ν_s,
+            is_planar = is_planar_s
+        )
         k_sel = resolve_depth_index(deps_s, depth, depth_level)
-        sel_time = isempty(times_s) ? 0.0 :
-                   times_s[clamp(resolve_time_index(times_s, time_seconds, time_index), 1, nt)]
+        sel_time = isempty(times_s) ? 0.0 : times_s[m_sel]
 
         return (
             lons = lons_s,
@@ -940,8 +990,8 @@ function extract_hydrodynamic_dataset(
             time_seconds = sel_time,
             resolved_time = sel_time,
             depth_index = k_sel,
-            depth_m = deps_s[clamp(k_sel, 1, length(deps_s))],
-            resolved_depth = deps_s[clamp(k_sel, 1, length(deps_s))],
+            depth_m = deps_s[k_sel],
+            resolved_depth = deps_s[k_sel],
             u = u_s,
             v = v_s,
             w = w_s,
@@ -955,58 +1005,17 @@ function extract_hydrodynamic_dataset(
             viscosity = diag.viscosity,
             richardson_number = diag.richardson,
             vorticity = diag.vorticity,
-            elevation = nothing,
+            elevation = elev_s,
             bathymetry = bathymetry_s
         )
     end
 
-    # 3. Zarr Storage Connection
+    # Zarr storage connection
     if !isnothing(hydro_input) && (hydro_input isa Zarr.ZGroup)
-        r_id = !isnothing(run_id) ? String(run_id) : begin
-            runs_df = list_simulation_runs(hydro_input)
-            nrow(runs_df) > 0 ? String(first(runs_df.run_id)) : "run_baseline_2025"
-        end
-        loaded = load_hydrodynamic_field(hydro_input, r_id; time_seconds = time_seconds, depth_level = depth_level)
-        diag = compute_hydrodynamic_diagnostics(loaded.lons, loaded.lats, loaded.depths, loaded.u, loaded.v, loaded.w, loaded.temperature, loaded.salinity)
-        k_sel = resolve_depth_index(loaded.depths, depth, depth_level)
-
-        return (
-            lons = loaded.lons,
-            lats = loaded.lats,
-            depths = loaded.depths,
-            times = !isnothing(time_seconds) ? [Float64(time_seconds)] : [0.0],
-            time_seconds = something(time_seconds, 0.0),
-            resolved_time = something(time_seconds, 0.0),
-            depth_index = k_sel,
-            depth_m = loaded.depths[k_sel],
-            resolved_depth = loaded.depths[k_sel],
-            u = loaded.u,
-            v = loaded.v,
-            w = loaded.w,
-            speed = hypot.(loaded.u, loaded.v),
-            temperature = loaded.temperature,
-            salinity = loaded.salinity,
-            density = diag.density,
-            stratification = diag.stratification,
-            salinity_stratification = diag.salinity_stratification,
-            diffusion = diag.diffusion,
-            viscosity = diag.viscosity,
-            richardson_number = diag.richardson,
-            vorticity = diag.vorticity,
-            elevation = loaded.elevation,
-            # Resolve the real seabed: prefer an explicit bathymetry carried on the record,
-            # else the ImmersedBoundaryGrid bottom height from the simulation JLD2. Never
-            # fabricate a flat plane, which would wrongly mask the real water column.
-            bathymetry = resolve_bathymetry_for_plot(
-                loaded.lons, loaded.lats;
-                sources = (hasproperty(loaded, :bathymetry) ? getproperty(loaded, :bathymetry) : nothing,
-                           hasproperty(hydro_input, :jld2_path) ? getproperty(hydro_input, :jld2_path) : nothing),
-                fallback = nothing
-            )
-        )
+        error("Direct Zarr.ZGroup input is unsupported; pass the Zarr store path or TethysDataset.")
     end
 
-    # 3. Direct Oceananigans Model Instance
+    # Direct Oceananigans model instance
     if !isnothing(hydro_input) && hasproperty(hydro_input, :velocities) && hasproperty(hydro_input, :tracers)
         g = hydro_input.grid
         coords = extract_grid_coordinates(g)
@@ -1014,22 +1023,26 @@ function extract_hydrodynamic_dataset(
         m_lats = coords.lats
         m_depths = coords.depths
 
-        u_arr = Array(interior(hydro_input.velocities.u))
-        v_arr = Array(interior(hydro_input.velocities.v))
-        w_arr = Array(interior(hydro_input.velocities.w))
-        t_arr = haskey(hydro_input.tracers, :T) ? Array(interior(hydro_input.tracers.T)) : fill(4.5, size(u_arr))
-        s_arr = haskey(hydro_input.tracers, :S) ? Array(interior(hydro_input.tracers.S)) : fill(33.0, size(u_arr))
-        elev_mat = hasproperty(hydro_input, :free_surface) && hasproperty(hydro_input.free_surface, :η) ?
+        c_shape = (length(m_lons), length(m_lats), length(m_depths))
+        u_arr = _to_centres(Array(interior(hydro_input.velocities.u)), c_shape)
+        v_arr = _to_centres(Array(interior(hydro_input.velocities.v)), c_shape)
+        w_arr = _to_centres(Array(interior(hydro_input.velocities.w)), c_shape)
+        t_arr = haskey(hydro_input.tracers, :T) ? Array(interior(hydro_input.tracers.T)) : fill(NaN, c_shape...)
+        s_arr = haskey(hydro_input.tracers, :S) ? Array(interior(hydro_input.tracers.S)) : nothing
+        elev_raw = hasproperty(hydro_input, :free_surface) && hasproperty(hydro_input.free_surface, :η) ?
                    Array(interior(hydro_input.free_surface.η)) : zeros(Float64, length(m_lons), length(m_lats))
+        elev_mat = ndims(elev_raw) == 3 ? dropdims(elev_raw; dims = 3) : elev_raw
 
-        bathy_mat = if g isa ImmersedBoundaryGrid && hasproperty(g.immersed_boundary, :bottom_height)
-            Array(interior(g.immersed_boundary.bottom_height))
-        else
-            nothing
-        end
+        bathy_mat = seabed_from_model(hydro_input)
 
         model_time = hasproperty(hydro_input, :clock) ? Float64(hydro_input.clock.time) : 0.0
-        diag = compute_hydrodynamic_diagnostics(m_lons, m_lats, m_depths, u_arr, v_arr, w_arr, t_arr, s_arr)
+        base_g_model = hasproperty(hydro_input.grid, :underlying_grid) ?
+            hydro_input.grid.underlying_grid : hydro_input.grid
+        is_planar_m = base_g_model isa RectilinearGrid
+        diag = compute_hydrodynamic_diagnostics(
+            m_lons, m_lats, m_depths, u_arr, v_arr, w_arr, t_arr, s_arr;
+            is_planar = is_planar_m
+        )
         k_sel = resolve_depth_index(m_depths, depth, depth_level)
 
         return (
@@ -1047,7 +1060,7 @@ function extract_hydrodynamic_dataset(
             w = Float64.(w_arr),
             speed = hypot.(Float64.(u_arr), Float64.(v_arr)),
             temperature = Float64.(t_arr),
-            salinity = Float64.(s_arr),
+            salinity = isnothing(s_arr) ? nothing : Float64.(s_arr),
             density = diag.density,
             stratification = diag.stratification,
             salinity_stratification = diag.salinity_stratification,
@@ -1056,11 +1069,11 @@ function extract_hydrodynamic_dataset(
             richardson_number = diag.richardson,
             vorticity = diag.vorticity,
             elevation = Float64.(elev_mat),
-            bathymetry = Float64.(bathy_mat)
+            bathymetry = isnothing(bathy_mat) ? nothing : Float64.(bathy_mat)
         )
     end
 
-    # 4. NamedTuple / Dict representation
+    # NamedTuple / Dict representation
     if !isnothing(hydro_input) && (hydro_input isa NamedTuple || hydro_input isa AbstractDict)
         get_field(keys_to_try, default_val) = begin
             for k in keys_to_try
@@ -1092,15 +1105,18 @@ function extract_hydrodynamic_dataset(
         in_v = get_field((:v, :v_velocity, :v_mean), zeros(Float64, nx_in, ny_in, nz_in))
         in_w = get_field((:w, :w_velocity), zeros(Float64, nx_in, ny_in, nz_in))
         in_t = get_field((:temperature, :T, :temp), fill(4.5, nx_in, ny_in, nz_in))
-        in_s = get_field((:salinity, :S, :sal), fill(33.0, nx_in, ny_in, nz_in))
+        in_s = get_field((:salinity, :S, :sal), nothing)
+        in_κ = get_field((:diffusion, :kappa, :κ), nothing)
+        in_ν = get_field((:viscosity, :nu, :ν), nothing)
         in_elev = get_field((:elevation, :η, :eta, :ssh), zeros(Float64, nx_in, ny_in))
         in_bathy = get_field((:bathymetry, :bathy, :elevation_bottom), nothing)
 
         # Handle 4D time slices if present
+        t_vec = get_field((:times, :t), [0.0])
+        t_sub = resolve_time_index(t_vec, time_seconds, time_index)
         slice_3d(arr) = begin
             if ndims(arr) == 4
-                t_sub = resolve_time_index(get_field((:times, :t), [0.0]), time_seconds, time_index)
-                return arr[:, :, :, clamp(t_sub, 1, size(arr, 4))]
+                return arr[:, :, :, t_sub]
             elseif ndims(arr) == 2
                 return reshape(arr, size(arr, 1), size(arr, 2), 1)
             else
@@ -1112,11 +1128,41 @@ function extract_hydrodynamic_dataset(
         v_3d = Float64.(slice_3d(in_v))
         w_3d = Float64.(slice_3d(in_w))
         t_3d = Float64.(slice_3d(in_t))
-        s_3d = Float64.(slice_3d(in_s))
+        s_3d = isnothing(in_s) ? nothing : Float64.(slice_3d(in_s))
+        κ_3d = isnothing(in_κ) ? nothing : Float64.(slice_3d(in_κ))
+        ν_3d = isnothing(in_ν) ? nothing : Float64.(slice_3d(in_ν))
+
+        elev_2d = if isnothing(in_elev)
+            nothing
+        elseif in_elev isa AbstractMatrix
+            Float64.(in_elev)
+        elseif ndims(in_elev) == 3
+            idx_3 = size(in_elev, 3) == 1 ? 1 : min(t_sub, size(in_elev, 3))
+            Float64.(in_elev[:, :, idx_3])
+        elseif ndims(in_elev) == 4
+            Float64.(in_elev[:, :, 1, min(t_sub, size(in_elev, 4))])
+        else
+            fill(0.0, nx_in, ny_in)
+        end
 
         times_arr = get_field((:times, :t), [something(time_seconds, 0.0)])
         sel_time = isempty(times_arr) ? 0.0 : times_arr[resolve_time_index(times_arr, time_seconds, time_index)]
-        diag = compute_hydrodynamic_diagnostics(in_lons, in_lats, in_depths, u_3d, v_3d, w_3d, t_3d, s_3d)
+        is_planar_nt = if hydro_input isa AbstractDict
+            get(hydro_input, :is_planar, get(hydro_input, "is_planar",
+                (haskey(hydro_input, :x) || haskey(hydro_input, "x")) &&
+                !(haskey(hydro_input, :lons) || haskey(hydro_input, :lon) ||
+                  haskey(hydro_input, "lons") || haskey(hydro_input, "lon"))
+            ))
+        else
+            hasproperty(hydro_input, :is_planar) ? Bool(hydro_input.is_planar) :
+                (hasproperty(hydro_input, :x) &&
+                 !hasproperty(hydro_input, :lons) &&
+                 !hasproperty(hydro_input, :lon))
+        end
+        diag = compute_hydrodynamic_diagnostics(
+            in_lons, in_lats, in_depths, u_3d, v_3d, w_3d, t_3d, s_3d;
+            native_κ = κ_3d, native_ν = ν_3d, is_planar = Bool(is_planar_nt)
+        )
         k_sel = resolve_depth_index(in_depths, depth, depth_level)
 
         return (
@@ -1142,7 +1188,7 @@ function extract_hydrodynamic_dataset(
             viscosity = diag.viscosity,
             richardson_number = diag.richardson,
             vorticity = diag.vorticity,
-            elevation = Float64.(in_elev isa AbstractMatrix ? in_elev : fill(0.0, nx_in, ny_in)),
+            elevation = elev_2d,
             bathymetry = resolve_bathymetry_for_plot(
                 collect(Float64, in_lons), collect(Float64, in_lats);
                 sources = (in_bathy, hydro_input), fallback = nothing
@@ -1150,7 +1196,7 @@ function extract_hydrodynamic_dataset(
         )
     end
 
-    # 5. Default Realistic Regional Hydrodynamic Synthesis with Temporal Evolution
+    # Synthetic regional hydrodynamic fallback with temporal evolution
     t_sec = something(time_seconds, 0.0)
     # The target grid is a fallback: a store's own coordinates replace it further up.
     # A range of length 1 over differing endpoints is an error in Julia, so when the
@@ -1243,11 +1289,11 @@ function extract_hydrodynamic_dataset(
             else
                 t_cil + ((abs(z) - 70.0) / 50.0) * (t_slope - t_cil)
             end
-            t_mat[i, j, k] = clamp(t_val, 0.5, 19.5)
+            t_mat[i, j, k] = 10.0 + 9.5 * tanh((t_val - 10.0) / 9.5)
 
             # Practical Salinity stratification
             s_val = 31.4 + 1.8 * (1.0 - y_norm) + 1.2 * x_norm + (abs(z) / 100.0) * 1.1
-            s_mat[i, j, k] = clamp(s_val, 30.2, 35.6)
+            s_mat[i, j, k] = 32.9 + 2.7 * tanh((s_val - 32.9) / 2.7)
         end
     end
 

@@ -2,7 +2,6 @@
 using Oceananigans
 using Oceananigans.Architectures: AbstractArchitecture, CPU, GPU
 using CUDA
-using Preferences
 
 """
     resolve_architecture(arch::Union{Symbol, String, Bool, AbstractArchitecture} = :cpu; 
@@ -45,7 +44,6 @@ function resolve_architecture(
         end
     end
 
-    # Create GPU backend - use Oceananigans' GPU constructor which handles backend creation
     try
         return GPU()
     catch err

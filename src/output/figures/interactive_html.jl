@@ -75,7 +75,7 @@ function export_interactive_tracks_html(
         mkpath(out_dir)
     end
 
-    # 1. Structure runs dictionary
+    # Runs dictionary
     runs_dict = Dict{String, Any}()
     if !isnothing(runs_data) && !isempty(runs_data)
         for (k, v) in runs_data
@@ -103,32 +103,14 @@ function export_interactive_tracks_html(
         error("Either `trajectories` or `runs_data` must be provided to `export_interactive_tracks_html`.")
     end
 
-    # 2. Extract Management Strata and Centroids
+    # Management strata and centroids
     strata_list = if isnothing(strata_definitions)
-        auto_polys = load_cfa_polygons("inputs")
-        if !isempty(auto_polys)
-            [
-                (
-                    name = string(s.name),
-                    color = s.color,
-                    is_polygon = true,
-                    polygon = s.coordinates,
-                    lon_min = s.lon[1],
-                    lon_max = s.lon[2],
-                    lat_min = s.lat[1],
-                    lat_max = s.lat[2],
-                    centroid_lat = mean([pt[1] for pt in s.coordinates]),
-                    centroid_lon = mean([pt[2] for pt in s.coordinates])
-                ) for s in auto_polys
-            ]
-        else
-            [
-                (name = "CFA 20-22 (Eastern NS)", color = "#3B82F6", is_polygon = false, polygon = Any[], lon_min = -62.0, lon_max = -57.0, lat_min = 44.5, lat_max = 47.5, centroid_lat = 46.0, centroid_lon = -59.5),
-                (name = "CFA 23-24 (Middle Shelf)", color = "#10B981", is_polygon = false, polygon = Any[], lon_min = -64.5, lon_max = -60.0, lat_min = 43.0, lat_max = 45.5, centroid_lat = 44.25, centroid_lon = -62.25),
-                (name = "CFA 4X (Southwest NS)", color = "#F59E0B", is_polygon = false, polygon = Any[], lon_min = -67.5, lon_max = -63.5, lat_min = 42.0, lat_max = 44.5, centroid_lat = 43.25, centroid_lon = -65.5),
-                (name = "Offshore / Slope", color = "#8B5CF6", is_polygon = false, polygon = Any[], lon_min = -68.0, lon_max = -57.0, lat_min = 41.5, lat_max = 43.0, centroid_lat = 42.25, centroid_lon = -62.5)
-            ]
-        end
+        [
+            (name = "CFA 20-22 (Eastern NS)", color = "#3B82F6", is_polygon = false, polygon = Any[], lon_min = -62.0, lon_max = -57.0, lat_min = 44.5, lat_max = 47.5, centroid_lat = 46.0, centroid_lon = -59.5),
+            (name = "CFA 23-24 (Middle Shelf)", color = "#10B981", is_polygon = false, polygon = Any[], lon_min = -64.5, lon_max = -60.0, lat_min = 43.0, lat_max = 45.5, centroid_lat = 44.25, centroid_lon = -62.25),
+            (name = "CFA 4X (Southwest NS)", color = "#F59E0B", is_polygon = false, polygon = Any[], lon_min = -67.5, lon_max = -63.5, lat_min = 42.0, lat_max = 44.5, centroid_lat = 43.25, centroid_lon = -65.5),
+            (name = "Offshore / Slope", color = "#8B5CF6", is_polygon = false, polygon = Any[], lon_min = -68.0, lon_max = -57.0, lat_min = 41.5, lat_max = 43.0, centroid_lat = 42.25, centroid_lon = -62.5)
+        ]
     else
         [
             (
@@ -170,10 +152,10 @@ function export_interactive_tracks_html(
     end
     strata_json = "[" * join(strata_json_entries, ",\n") * "]"
 
-    # 3. Serialize each run
+    # Serialize each run
     run_json_blocks = String[]
     for (run_key, run_data) in runs_dict
-        trajs = canonicalize_trajectories(run_data.trajectories)
+        trajs = run_data.trajectories
         lons = trajs.lons
         lats = trajs.lats
         depths = trajs.depths
@@ -181,14 +163,18 @@ function export_interactive_tracks_html(
         times = trajs.times
         n_p, n_t = size(lons)
 
-        temps = trajs.temperatures
-        dds = trajs.degree_days_timeseries
-        survs = trajs.survival_probability
+        temps = hasproperty(trajs, :temperatures) ? trajs.temperatures : fill(NaN, n_p, n_t)
+        dds = hasproperty(trajs, :degree_days_timeseries) ? trajs.degree_days_timeseries : fill(NaN, n_p, n_t)
+        survs = hasproperty(trajs, :survival_probability) ? trajs.survival_probability : fill(1.0, n_p, n_t)
 
-        statuses = [string(s) for s in trajs.settlement_status]
-        alive = trajs.alive
-        ages = trajs.settlement_age
-        ids = trajs.ids
+        statuses = hasproperty(trajs, :settlement_status) ?
+            [string(s) for s in trajs.settlement_status] : fill("pelagic", n_p)
+        alive_raw = hasproperty(trajs, :alive) ? trajs.alive : trues(n_p)
+        alive = ndims(alive_raw) == 1 ? vec(alive_raw) : vec(alive_raw[:, end])
+        ages = hasproperty(trajs, :settlement_age) ? trajs.settlement_age : fill(NaN, n_p)
+        ids = hasproperty(trajs, :ids) ? trajs.ids : collect(1:n_p)
+        json_num(x, digits) = (x !== nothing && isfinite(x)) ?
+            string(round(Float64(x), digits = digits)) : "null"
 
         # ── Payload decimation ────────────────────────────────────────────────
         # The HTML embeds every array as inline JSON, so a full-resolution run is
@@ -223,25 +209,25 @@ function export_interactive_tracks_html(
 
         p_entries = String[]
         for p in track_idx
-            p_lons = [round(lons[p, t], digits = 4) for t in time_idx]
-            p_lats = [round(lats[p, t], digits = 4) for t in time_idx]
-            p_depths = [round(depths[p, t], digits = 0) for t in time_idx]
-            p_temps = [round(temps[p, t], digits = 1) for t in time_idx]
-            p_dds = [round(dds[p, t], digits = 1) for t in time_idx]
-            p_survs = [round(survs[p, t], digits = 3) for t in time_idx]
+            p_lons = "[" * join([json_num(lons[p, t], 4) for t in time_idx], ",") * "]"
+            p_lats = "[" * join([json_num(lats[p, t], 4) for t in time_idx], ",") * "]"
+            p_depths = "[" * join([json_num(depths[p, t], 0) for t in time_idx], ",") * "]"
+            p_temps = "[" * join([json_num(temps[p, t], 1) for t in time_idx], ",") * "]"
+            p_dds = "[" * join([json_num(dds[p, t], 1) for t in time_idx], ",") * "]"
+            p_survs = "[" * join([json_num(survs[p, t], 3) for t in time_idx], ",") * "]"
             p_stages = [string(stages[p, t]) for t in time_idx]
 
             push!(p_entries, """{
                 "id": $(ids[p]),
                 "status": "$(statuses[p])",
                 "alive": $(alive[p]),
-                "settlement_age_days": $(round(ages[p] / 86400.0, digits = 2)),
-                "lons": [$(join(p_lons, ","))],
-                "lats": [$(join(p_lats, ","))],
-                "depths": [$(join(p_depths, ","))],
-                "temps": [$(join(p_temps, ","))],
-                "dds": [$(join(p_dds, ","))],
-                "survs": [$(join(p_survs, ","))],
+                "settlement_age_days": $(json_num(ages[p] / 86400.0, 2)),
+                "lons": $(p_lons),
+                "lats": $(p_lats),
+                "depths": $(p_depths),
+                "temps": $(p_temps),
+                "dds": $(p_dds),
+                "survs": $(p_survs),
                 "stages": [$(join(["\"$s\"" for s in p_stages], ","))]
             }""")
         end
@@ -252,8 +238,10 @@ function export_interactive_tracks_html(
         n_alive = count(identity, alive)
         settle_pct = n_p > 0 ? round(100.0 * n_settled / n_p, digits = 1) : 0.0
         survival_pct = n_p > 0 ? round(100.0 * n_alive / n_p, digits = 1) : 0.0
-        mean_pld = round(mean([a / 86400.0 for a in ages]), digits = 1)
-        mean_temp_val = round(mean(temps), digits = 2)
+        valid_ages = [Float64(a) / 86400.0 for a in ages if a !== nothing && isfinite(a)]
+        mean_pld = isempty(valid_ages) ? 0.0 : round(mean(valid_ages), digits = 1)
+        valid_temps = [Float64(t) for t in temps if t !== nothing && isfinite(t)]
+        mean_temp_val = isempty(valid_temps) ? 0.0 : round(mean(valid_temps), digits = 2)
 
         # Gridded settlement density, velocity quivers, and thermal field
         g_disp = run_data.gridded_dispersal
@@ -334,17 +322,17 @@ function export_interactive_tracks_html(
             end
         end
 
-        # 4. Hydrodynamic Model Outputs (Advection, Temperature, Salinity, Elevation, Upwelling, Bathymetry)
+        # Hydrodynamic model outputs (advection, temperature, salinity, elevation, upwelling, bathymetry)
         hydro_source = hasproperty(run_data, :hydrodynamics) && !isnothing(run_data.hydrodynamics) ?
                        run_data.hydrodynamics :
                        (hasproperty(run_data, :model) && !isnothing(run_data.model) ? run_data.model : hydrodynamics)
 
-        min_lon_p = minimum(lons) - 0.4
-        max_lon_p = maximum(lons) + 0.4
-        min_lat_p = minimum(lats) - 0.3
-        max_lat_p = maximum(lats) + 0.3
-        d_lon = (min_lon_p, max_lon_p)
-        d_lat = (min_lat_p, max_lat_p)
+        finite_lons = filter(isfinite, lons)
+        finite_lats = filter(isfinite, lats)
+        d_lon = isempty(finite_lons) ? (-68.0, -57.0) :
+            (minimum(finite_lons) - 0.4, maximum(finite_lons) + 0.4)
+        d_lat = isempty(finite_lats) ? (42.0, 47.0) :
+            (minimum(finite_lats) - 0.3, maximum(finite_lats) + 0.3)
 
         hydro_data = extract_hydrodynamic_dataset(
             hydro_source,
@@ -376,22 +364,25 @@ function export_interactive_tracks_html(
         for k_idx in 1:nz_h
             vec_entries_k = String[]
             for i in 1:stride_h:nx_h, j in 1:stride_h:ny_h
-                lon_v = round(h_lons[i], digits = 4)
-                lat_v = round(h_lats[j], digits = 4)
-                u_val = round(hydro_data.u[i, j, k_idx] * 100.0, digits = 2)
-                v_val = round(hydro_data.v[i, j, k_idx] * 100.0, digits = 2)
-                spd_val = round(hydro_data.speed[i, j, k_idx] * 100.0, digits = 2)
-                w_val = round(hydro_data.w[i, j, k_idx] * 1000.0, digits = 3)
-                t_val = round(hydro_data.temperature[i, j, k_idx], digits = 2)
-                s_val = round(hydro_data.salinity[i, j, k_idx], digits = 2)
-                strat_val = round(hydro_data.stratification[i, j, k_idx] * 10000.0, digits = 3)
-                diff_val = round(hydro_data.diffusion[i, j, k_idx] * 10000.0, digits = 3)
-                eta_val = round(hydro_data.elevation[i, j] * 100.0, digits = 1)
-                # Seabed depth is optional metadata; emit NaN when the source record
+                u_raw = hydro_data.u[i, j, k_idx]
+                v_raw = hydro_data.v[i, j, k_idx]
+                (isfinite(u_raw) && isfinite(v_raw)) || continue
+                lon_v = json_num(h_lons[i], 4)
+                lat_v = json_num(h_lats[j], 4)
+                u_val = json_num(u_raw * 100.0, 2)
+                v_val = json_num(v_raw * 100.0, 2)
+                spd_val = json_num(hydro_data.speed[i, j, k_idx] * 100.0, 2)
+                w_val = json_num(hydro_data.w[i, j, k_idx] * 1000.0, 3)
+                t_val = json_num(hydro_data.temperature[i, j, k_idx], 2)
+                s_val = isnothing(hydro_data.salinity) ? "null" : json_num(hydro_data.salinity[i, j, k_idx], 2)
+                strat_val = json_num(hydro_data.stratification[i, j, k_idx] * 10000.0, 3)
+                diff_val = json_num(hydro_data.diffusion[i, j, k_idx] * 10000.0, 3)
+                eta_val = isnothing(hydro_data.elevation) ? "null" : json_num(hydro_data.elevation[i, j] * 100.0, 1)
+                # Seabed depth is optional metadata; emit null when the source record
                 # carries no bathymetry so the Leaflet depth control is skipped rather
                 # than fabricated from an invented flat plane.
-                b_val = has_hydro_bathy ? round(hydro_data.bathymetry[i, j], digits = 1) : "null"
-                dir_deg = round(mod(90.0 - rad2deg(atan(hydro_data.v[i, j, k_idx], hydro_data.u[i, j, k_idx])), 360.0), digits = 1)
+                b_val = has_hydro_bathy ? json_num(hydro_data.bathymetry[i, j], 1) : "null"
+                dir_deg = json_num(mod(90.0 - rad2deg(atan(v_raw, u_raw)), 360.0), 1)
 
                 v_item = """{"lon":$(lon_v),"lat":$(lat_v),"u":$(u_val),"v":$(v_val),"speed":$(spd_val),"dir":$(dir_deg),"w":$(w_val),"temp":$(t_val),"sal":$(s_val),"strat":$(strat_val),"diff":$(diff_val),"eta":$(eta_val),"depth":$(b_val)}"""
                 push!(vec_entries_k, v_item)
@@ -400,15 +391,17 @@ function export_interactive_tracks_html(
                 end
             end
 
-            t_k_json = "[" * join(["[" * join([string(round(hydro_data.temperature[i, j, k_idx], digits = 2)) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
-            s_k_json = "[" * join(["[" * join([string(round(hydro_data.salinity[i, j, k_idx], digits = 2)) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
-            spd_k_json = "[" * join(["[" * join([string(round(hydro_data.speed[i, j, k_idx] * 100.0, digits = 2)) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
-            w_k_json = "[" * join(["[" * join([string(round(hydro_data.w[i, j, k_idx] * 1000.0, digits = 3)) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
-            strat_k_json = "[" * join(["[" * join([string(round(hydro_data.stratification[i, j, k_idx] * 10000.0, digits = 3)) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
-            diff_k_json = "[" * join(["[" * join([string(round(hydro_data.diffusion[i, j, k_idx] * 10000.0, digits = 3)) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
+            t_k_json = "[" * join(["[" * join([json_num(hydro_data.temperature[i, j, k_idx], 2) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
+            s_k_json = isnothing(hydro_data.salinity) ?
+                ("[" * join(["[" * join(["null" for _ in 1:ny_h], ",") * "]" for _ in 1:nx_h], ",") * "]") :
+                ("[" * join(["[" * join([json_num(hydro_data.salinity[i, j, k_idx], 2) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]")
+            spd_k_json = "[" * join(["[" * join([json_num(hydro_data.speed[i, j, k_idx] * 100.0, 2) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
+            w_k_json = "[" * join(["[" * join([json_num(hydro_data.w[i, j, k_idx] * 1000.0, 3) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
+            strat_k_json = "[" * join(["[" * join([json_num(hydro_data.stratification[i, j, k_idx] * 10000.0, 3) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
+            diff_k_json = "[" * join(["[" * join([json_num(hydro_data.diffusion[i, j, k_idx] * 10000.0, 3) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
 
             valid_t = filter(!isnan, hydro_data.temperature[:, :, k_idx])
-            valid_s = filter(!isnan, hydro_data.salinity[:, :, k_idx])
+            valid_s = isnothing(hydro_data.salinity) ? Float64[] : filter(!isnan, hydro_data.salinity[:, :, k_idx])
             valid_spd = filter(!isnan, hydro_data.speed[:, :, k_idx] .* 100.0)
             valid_w = filter(!isnan, hydro_data.w[:, :, k_idx] .* 1000.0)
             valid_strat = filter(!isnan, hydro_data.stratification[:, :, k_idx] .* 10000.0)
@@ -433,15 +426,17 @@ function export_interactive_tracks_html(
             }""")
         end
 
-        eta_grid_json = "[" * join(["[" * join([string(round(hydro_data.elevation[i, j] * 100.0, digits = 1)) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
+        eta_grid_json = isnothing(hydro_data.elevation) ?
+            ("[" * join(["[" * join(["null" for _ in 1:ny_h], ",") * "]" for _ in 1:nx_h], ",") * "]") :
+            ("[" * join(["[" * join([json_num(hydro_data.elevation[i, j] * 100.0, 1) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]")
         # Bathymetry grid is optional: emit JSON nulls and a degenerate colour range when
         # the source record carries no seabed, so the map renders without a depth layer
         # instead of indexing a missing array.
         bathy_grid_json = has_hydro_bathy ?
-            ("[" * join(["[" * join([string(round(hydro_data.bathymetry[i, j], digits = 1)) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]") :
+            ("[" * join(["[" * join([json_num(hydro_data.bathymetry[i, j], 1) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]") :
             ("[" * join(["[" * join(["null" for _ in 1:ny_h], ",") * "]" for _ in 1:nx_h], ",") * "]")
 
-        valid_eta = filter(!isnan, hydro_data.elevation .* 100.0)
+        valid_eta = isnothing(hydro_data.elevation) ? Float64[] : filter(!isnan, hydro_data.elevation .* 100.0)
         valid_b = has_hydro_bathy ? filter(isfinite, hydro_data.bathymetry) : Float64[]
         eta_min = isempty(valid_eta) ? -10.0 : round(minimum(valid_eta), digits=1)
         eta_max = isempty(valid_eta) ? 10.0 : round(maximum(valid_eta), digits=1)
@@ -451,16 +446,18 @@ function export_interactive_tracks_html(
         # Surface grids for backwards compatibility
         t_min_s = isempty(filter(!isnan, hydro_data.temperature[:, :, k_surface])) ? 0.0 : round(minimum(filter(!isnan, hydro_data.temperature[:, :, k_surface])), digits=2)
         t_max_s = isempty(filter(!isnan, hydro_data.temperature[:, :, k_surface])) ? 15.0 : round(maximum(filter(!isnan, hydro_data.temperature[:, :, k_surface])), digits=2)
-        s_min_s = isempty(filter(!isnan, hydro_data.salinity[:, :, k_surface])) ? 30.0 : round(minimum(filter(!isnan, hydro_data.salinity[:, :, k_surface])), digits=2)
-        s_max_s = isempty(filter(!isnan, hydro_data.salinity[:, :, k_surface])) ? 35.5 : round(maximum(filter(!isnan, hydro_data.salinity[:, :, k_surface])), digits=2)
+        s_surf_valid = isnothing(hydro_data.salinity) ? Float64[] : filter(!isnan, hydro_data.salinity[:, :, k_surface])
+        s_min_s = isempty(s_surf_valid) ? 30.0 : round(minimum(s_surf_valid), digits=2)
+        s_max_s = isempty(s_surf_valid) ? 35.5 : round(maximum(s_surf_valid), digits=2)
         spd_max_s = isempty(filter(!isnan, hydro_data.speed[:, :, k_surface] .* 100.0)) ? 25.0 : round(maximum(filter(!isnan, hydro_data.speed[:, :, k_surface] .* 100.0)), digits=1)
         w_min_s = isempty(filter(!isnan, hydro_data.w[:, :, k_surface] .* 1000.0)) ? -0.5 : round(minimum(filter(!isnan, hydro_data.w[:, :, k_surface] .* 1000.0)), digits=2)
         w_max_s = isempty(filter(!isnan, hydro_data.w[:, :, k_surface] .* 1000.0)) ? 0.5 : round(maximum(filter(!isnan, hydro_data.w[:, :, k_surface] .* 1000.0)), digits=2)
 
-        temp_s_json = "[" * join(["[" * join([string(round(hydro_data.temperature[i, j, k_surface], digits = 2)) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
-        sal_s_json = "[" * join(["[" * join([string(round(hydro_data.salinity[i, j, k_surface], digits = 2)) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
-        spd_s_json = "[" * join(["[" * join([string(round(hydro_data.speed[i, j, k_surface] * 100.0, digits = 2)) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
-        w_s_json = "[" * join(["[" * join([string(round(hydro_data.w[i, j, k_surface] * 1000.0, digits = 3)) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
+        temp_s_json = "[" * join(["[" * join([json_num(hydro_data.temperature[i, j, k_surface], 2) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
+        sal_s_json = isnothing(hydro_data.salinity) ? "null" :
+            "[" * join(["[" * join([json_num(hydro_data.salinity[i, j, k_surface], 2) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
+        spd_s_json = "[" * join(["[" * join([json_num(hydro_data.speed[i, j, k_surface] * 100.0, 2) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
+        w_s_json = "[" * join(["[" * join([json_num(hydro_data.w[i, j, k_surface] * 1000.0, 3) for j in 1:ny_h], ",") * "]" for i in 1:nx_h], ",") * "]"
 
         hydro_json = """{
             "lons": [$(join([string(round(x, digits=4)) for x in h_lons], ","))],
@@ -1241,10 +1238,17 @@ function export_interactive_tracks_html(
                     const v11 = grid2D[i1][j1];
 
                     const val = (1 - fx) * (1 - fy) * v00 + fx * (1 - fy) * v10 + (1 - fx) * fy * v01 + fx * fy * v11;
+                    const pIndex = (py * width + px) * 4;
+                    if (!Number.isFinite(v00) || !Number.isFinite(v10) || !Number.isFinite(v01) || !Number.isFinite(v11) || !Number.isFinite(val)) {
+                        data[pIndex] = 0;
+                        data[pIndex + 1] = 0;
+                        data[pIndex + 2] = 0;
+                        data[pIndex + 3] = 0;
+                        continue;
+                    }
                     const norm = Math.min(1.0, Math.max(0.0, (val - minVal) / range));
                     const rgba = colormapFn(norm);
 
-                    const pIndex = (py * width + px) * 4;
                     data[pIndex] = rgba[0];
                     data[pIndex + 1] = rgba[1];
                     data[pIndex + 2] = rgba[2];
@@ -1273,9 +1277,19 @@ function export_interactive_tracks_html(
             document.getElementById('legend-bar').style.background = gradientCss;
         }
 
+        function isValidLatLon(lat, lon) {
+            return lat != null && lon != null && Number.isFinite(lat) && Number.isFinite(lon);
+        }
+
         function rebuildHydroLayers() {
             [hydroAdvectionLayer, hydroSpeedLayer, hydroTempLayer, hydroSalLayer,
-             hydroStratLayer, hydroDiffLayer, hydroUpwellingLayer].forEach(l => l.clearLayers());
+             hydroStratLayer, hydroDiffLayer, hydroUpwellingLayer].forEach(l => {
+                l.eachLayer(layer => {
+                    const idx = activeRasterLayers.indexOf(layer);
+                    if (idx !== -1) activeRasterLayers.splice(idx, 1);
+                });
+                l.clearLayers();
+            });
 
             const hydro = currentRun.hydrodynamics;
             if (!hydro || !hydro.lons || !hydro.lats) return;
@@ -1390,7 +1404,9 @@ function export_interactive_tracks_html(
             pList.forEach((p) => {
                 const fullLatLngs = [];
                 for (let t = 0; t < nTimes; t++) {
-                    fullLatLngs.push([p.lats[t], p.lons[t]]);
+                    if (isValidLatLon(p.lats[t], p.lons[t])) {
+                        fullLatLngs.push([p.lats[t], p.lons[t]]);
+                    }
                 }
 
                 // Full Polyline
@@ -1411,45 +1427,62 @@ function export_interactive_tracks_html(
                 progressTrackPolylines.push(progPoly);
                 progressTracksLayer.addLayer(progPoly);
 
+                const firstValidPt = fullLatLngs.length > 0 ? fullLatLngs[0] : null;
+                const initLatLon = isValidLatLon(p.lats[0], p.lons[0]) ? [p.lats[0], p.lons[0]] : firstValidPt;
+
                 // Head Marker
-                const marker = L.circleMarker([p.lats[0], p.lons[0]], {
-                    radius: 5.5,
-                    color: '#ffffff',
-                    weight: 2,
-                    fillColor: getColor(p, 0),
-                    fillOpacity: 1.0
-                }).on('click', () => selectParticle(p.id));
-                marker.bindTooltip(`<b>Larva #\${p.id}</b> (\${p.stages[0]})`, { sticky: true });
-                headMarkers.push(marker);
-                activeHeadsLayer.addLayer(marker);
+                if (initLatLon) {
+                    const marker = L.circleMarker(initLatLon, {
+                        radius: 5.5,
+                        color: '#ffffff',
+                        weight: 2,
+                        fillColor: getColor(p, 0),
+                        fillOpacity: 1.0
+                    }).on('click', () => selectParticle(p.id));
+                    marker.bindTooltip(`<b>Larva #\${p.id}</b> (\${p.stages[0]})`, { sticky: true });
+                    headMarkers.push(marker);
+                    activeHeadsLayer.addLayer(marker);
+                } else {
+                    headMarkers.push(null);
+                }
 
                 // Spawning Release Marker
-                const relMarker = L.circleMarker([p.lats[0], p.lons[0]], {
-                    radius: 4,
-                    color: '#10b981',
-                    fillColor: '#059669',
-                    fillOpacity: 0.85,
-                    weight: 1.5
-                }).bindPopup(`<b>Spawning Release #\${p.id}</b><br>Lon: \${p.lons[0].toFixed(3)}°E<br>Lat: \${p.lats[0].toFixed(3)}°N`);
-                releaseMarkersLayer.addLayer(relMarker);
+                if (isValidLatLon(p.lats[0], p.lons[0])) {
+                    const relMarker = L.circleMarker([p.lats[0], p.lons[0]], {
+                        radius: 4,
+                        color: '#10b981',
+                        fillColor: '#059669',
+                        fillOpacity: 0.85,
+                        weight: 1.5
+                    }).bindPopup(`<b>Spawning Release #\${p.id}</b><br>Lon: \${p.lons[0].toFixed(3)}°E<br>Lat: \${p.lats[0].toFixed(3)}°N`);
+                    releaseMarkersLayer.addLayer(relMarker);
+                }
 
                 // Settlement Marker (if settled)
                 if (p.status === "settled_successful") {
                     const lastT = nTimes - 1;
-                    const setMarker = L.circleMarker([p.lats[lastT], p.lons[lastT]], {
-                        radius: 6,
-                        color: '#f59e0b',
-                        fillColor: '#d97706',
-                        fillOpacity: 0.9,
-                        weight: 2
-                    }).bindPopup(`<b>Benthic Settlement Site #\${p.id}</b><br>Age: \${p.settlement_age_days} d<br>Lon: \${p.lons[lastT].toFixed(3)}°E<br>Lat: \${p.lats[lastT].toFixed(3)}°N`);
-                    settlementMarkersLayer.addLayer(setMarker);
+                    if (isValidLatLon(p.lats[lastT], p.lons[lastT])) {
+                        const setMarker = L.circleMarker([p.lats[lastT], p.lons[lastT]], {
+                            radius: 6,
+                            color: '#f59e0b',
+                            fillColor: '#d97706',
+                            fillOpacity: 0.9,
+                            weight: 2
+                        }).bindPopup(`<b>Benthic Settlement Site #\${p.id}</b><br>Age: \${p.settlement_age_days} d<br>Lon: \${p.lons[lastT].toFixed(3)}°E<br>Lat: \${p.lats[lastT].toFixed(3)}°N`);
+                        settlementMarkersLayer.addLayer(setMarker);
+                    }
                 }
             });
 
             // 3. Hydrodynamic Model Outputs Setup
             const hydro = currentRun.hydrodynamics;
             selectedDepthIdx = 0;
+            if (hydro && hydro.depths && hydro.depths.length > 0) {
+                let minAbs = Infinity;
+                hydro.depths.forEach((d, idx) => {
+                    if (Math.abs(d) < minAbs) { minAbs = Math.abs(d); selectedDepthIdx = idx; }
+                });
+            }
             const depthSelect = document.getElementById('hydro-depth-select');
             if (depthSelect) {
                 depthSelect.innerHTML = '';
@@ -1457,7 +1490,7 @@ function export_interactive_tracks_html(
                     hydro.depths.forEach((d, idx) => {
                         const opt = document.createElement('option');
                         opt.value = idx;
-                        opt.textContent = `\${Math.abs(d).toFixed(1)} m \${d === 0 ? "(Surface)" : "(Subsurface)"}`;
+                        opt.textContent = `\${Math.abs(d).toFixed(1)} m \${idx === selectedDepthIdx ? "(Surface)" : "(Subsurface)"}`;
                         if (idx === selectedDepthIdx) opt.selected = true;
                         depthSelect.appendChild(opt);
                     });
@@ -1543,9 +1576,9 @@ function export_interactive_tracks_html(
             slider.value = 0;
 
             // Auto-fit Bounds
-            const allLats = pList.flatMap(p => p.lats);
-            const allLons = pList.flatMap(p => p.lons);
-            if (allLats.length > 0) {
+            const allLats = pList.flatMap(p => p.lats).filter(v => v != null && Number.isFinite(v));
+            const allLons = pList.flatMap(p => p.lons).filter(v => v != null && Number.isFinite(v));
+            if (allLats.length > 0 && allLons.length > 0) {
                 map.fitBounds([
                     [Math.min(...allLats) - 0.25, Math.min(...allLons) - 0.25],
                     [Math.max(...allLats) + 0.25, Math.max(...allLons) + 0.25]
@@ -1593,14 +1626,19 @@ function export_interactive_tracks_html(
                 const col = getColor(p, step);
 
                 if (headMarkers[idx]) {
-                    headMarkers[idx].setLatLng([lat, lon]);
-                    headMarkers[idx].setStyle({
-                        fillColor: col,
-                        opacity: 1,
-                        fillOpacity: 1,
-                        radius: (focusParticleId === p.id) ? 9 : 5.5
-                    });
-                    headMarkers[idx].setTooltipContent(`<b>Larva #\${p.id}</b> (\${p.stages[step]} • \${p.depths[step].toFixed(1)}m)`);
+                    if (isValidLatLon(lat, lon)) {
+                        headMarkers[idx].setLatLng([lat, lon]);
+                        headMarkers[idx].setStyle({
+                            fillColor: col,
+                            opacity: 1,
+                            fillOpacity: 1,
+                            radius: (focusParticleId === p.id) ? 9 : 5.5
+                        });
+                        const depthStr = (p.depths && p.depths[step] != null) ? `\${p.depths[step].toFixed(1)}m` : 'N/A';
+                        headMarkers[idx].setTooltipContent(`<b>Larva #\${p.id}</b> (\${p.stages[step]} • \${depthStr})`);
+                    } else {
+                        headMarkers[idx].setStyle({ opacity: 0, fillOpacity: 0 });
+                    }
                 }
 
                 if (fullTrackPolylines[idx]) {
@@ -1615,7 +1653,9 @@ function export_interactive_tracks_html(
                     if (showTrails && step > 0) {
                         const progPts = [];
                         for (let t = 0; t <= step; t++) {
-                            progPts.push([p.lats[t], p.lons[t]]);
+                            if (isValidLatLon(p.lats[t], p.lons[t])) {
+                                progPts.push([p.lats[t], p.lons[t]]);
+                            }
                         }
                         progressTrackPolylines[idx].setLatLngs(progPts);
                         progressTrackPolylines[idx].setStyle({
@@ -1624,7 +1664,10 @@ function export_interactive_tracks_html(
                             weight: (focusParticleId === p.id) ? 4.5 : 3.2
                         });
                     } else if (showTrails && step === 0) {
-                        const initPts = [[p.lats[0], p.lons[0]], [p.lats[Math.min(1, nTimes - 1)], p.lons[Math.min(1, nTimes - 1)]]];
+                        const initPts = [];
+                        if (isValidLatLon(p.lats[0], p.lons[0])) initPts.push([p.lats[0], p.lons[0]]);
+                        const t1 = Math.min(1, nTimes - 1);
+                        if (isValidLatLon(p.lats[t1], p.lons[t1])) initPts.push([p.lats[t1], p.lons[t1]]);
                         progressTrackPolylines[idx].setLatLngs(initPts);
                         progressTrackPolylines[idx].setStyle({ color: col, opacity: 0.9, weight: 3.0 });
                     } else {
@@ -1642,13 +1685,13 @@ function export_interactive_tracks_html(
         function updateHUD(p, step) {
             document.getElementById('hud-id').textContent = `#\${p.id}`;
             document.getElementById('hud-stage').textContent = p.stages[step];
-            document.getElementById('hud-depth').textContent = `\${p.depths[step].toFixed(1)} m`;
-            document.getElementById('hud-temp').textContent = `\${p.temps[step].toFixed(2)} °C`;
-            document.getElementById('hud-sal').textContent = `33.2 PSU`;
-            document.getElementById('hud-current').textContent = `~8.5 cm/s`;
-            document.getElementById('hud-strat').textContent = `0.85 10⁻⁴s⁻²`;
-            document.getElementById('hud-diff').textContent = `2.5 10⁻⁴m²/s`;
-            document.getElementById('hud-surv').textContent = `\${(p.survs[step] * 100).toFixed(1)} %`;
+            document.getElementById('hud-depth').textContent = (p.depths && p.depths[step] != null) ? `\${p.depths[step].toFixed(1)} m` : 'N/A';
+            document.getElementById('hud-temp').textContent = (p.temps && p.temps[step] != null) ? `\${p.temps[step].toFixed(2)} °C` : 'N/A';
+            document.getElementById('hud-sal').textContent = (p.sals && p.sals[step] != null) ? `\${p.sals[step].toFixed(2)} PSU` : 'N/A';
+            document.getElementById('hud-current').textContent = (p.speeds && p.speeds[step] != null) ? `\${(p.speeds[step] * 100).toFixed(1)} cm/s` : 'N/A';
+            document.getElementById('hud-strat').textContent = 'N/A';
+            document.getElementById('hud-diff').textContent = 'N/A';
+            document.getElementById('hud-surv').textContent = (p.survs && p.survs[step] != null) ? `\${(p.survs[step] * 100).toFixed(1)} %` : 'N/A';
         }
 
         function selectParticle(id) {
@@ -1656,7 +1699,9 @@ function export_interactive_tracks_html(
             document.getElementById('particle-select').value = id;
             const p = currentRun.particles.find(item => item.id === id);
             if (p) {
-                map.setView([p.lats[currentStep], p.lons[currentStep]], 9);
+                if (isValidLatLon(p.lats[currentStep], p.lons[currentStep])) {
+                    map.setView([p.lats[currentStep], p.lons[currentStep]], 9);
+                }
                 updateHUD(p, currentStep);
             }
             updateFrame(currentStep);
@@ -1685,8 +1730,8 @@ function export_interactive_tracks_html(
 
                 if (lon >= minLon && lon <= maxLon && lat >= minLat && lat <= maxLat) {
                     const nx = hLons.length, ny = hLats.length;
-                    const i = Math.min(nx - 1, Math.max(0, Math.floor(((lon - minLon) / (maxLon - minLon)) * (nx - 1))));
-                    const j = Math.min(ny - 1, Math.max(0, Math.floor(((lat - minLat) / (maxLat - minLat)) * (ny - 1))));
+                    const i = (nx > 1 && maxLon > minLon) ? Math.min(nx - 1, Math.max(0, Math.floor(((lon - minLon) / (maxLon - minLon)) * (nx - 1)))) : 0;
+                    const j = (ny > 1 && maxLat > minLat) ? Math.min(ny - 1, Math.max(0, Math.floor(((lat - minLat) / (maxLat - minLat)) * (ny - 1)))) : 0;
 
                     const lvl = (hydro.depth_levels && hydro.depth_levels[selectedDepthIdx]) ? hydro.depth_levels[selectedDepthIdx] : null;
                     const curDepth = (hydro.depths && hydro.depths.length > selectedDepthIdx) ? Math.abs(hydro.depths[selectedDepthIdx]).toFixed(1) : "0.0";
@@ -1892,8 +1937,8 @@ end
         title::AbstractString = "Interactive Larval Dispersal & Demographic Connectivity Map"
     ) -> String
 
-Convenience wrapper to generate and export an interactive Leaflet HTML map of particle tracks,
-supporting multi-run data dictionaries, hydrodynamic Eulerian flow fields, and full spatial layer suites.
+Generate and export an interactive Leaflet HTML map of particle tracks, Eulerian flow fields,
+and spatial layers.
 """
 function plot_interactive_trajectories_map(
     trajectories::Union{Nothing, NamedTuple} = nothing;
@@ -1943,54 +1988,106 @@ for a given hydrodynamic diagnostic variable at the selected discrete depth leve
 # Outputs
 - `Tuple{Matrix{Float64}, Symbol, String}`: 2D field matrix, CairoMakie colormap, label.
 """
+function _bottom_wet_slice(
+    arr3d::AbstractArray{<:Real, 3},
+    depths::AbstractVector{<:Real},
+    bathy
+)::Matrix{Float64}
+    nx, ny, nz = size(arr3d)
+    out = fill(NaN, nx, ny)
+    for j in 1:ny, i in 1:nx
+        b = isnothing(bathy) ? -Inf : Float64(bathy[i, j])
+        (!isnothing(bathy) && (!isfinite(b) || b >= 0.0)) && continue
+        best_k = 0
+        best_z = Inf
+        for k in 1:nz
+            v = Float64(arr3d[i, j, k])
+            isfinite(v) || continue
+            z_k = depths[k] > 0 ? -Float64(depths[k]) : Float64(depths[k])
+            if (isnothing(bathy) || z_k >= b) && z_k < best_z
+                best_z = z_k
+                best_k = k
+            end
+        end
+        best_k > 0 && (out[i, j] = Float64(arr3d[i, j, best_k]))
+    end
+    return out
+end
+
 function resolve_hydrodynamic_frame_data(
     hydro_frame::NamedTuple,
-    variable::Symbol
+    variable::Symbol;
+    bottom::Bool = false
 )::Tuple{Matrix{Float64}, Symbol, String}
     k = hydro_frame.depth_index
-    z_cur = (hasproperty(hydro_frame, :depths) && k <= length(hydro_frame.depths)) ?
-        hydro_frame.depths[k] : -10.0
+    depths_vec = hasproperty(hydro_frame, :depths) ? hydro_frame.depths : Float64[]
+    z_cur = (!isempty(depths_vec) && k <= length(depths_vec)) ?
+        depths_vec[k] : -10.0
     bathy = hasproperty(hydro_frame, :bathymetry) ? hydro_frame.bathymetry : nothing
 
     mask_dry(mat::AbstractMatrix) = begin
         out = copy(mat)
         if !isnothing(bathy) && size(bathy) == size(out)
-            # Immersed cells: bottom is shallower than current depth or dry land (bathy >= 0)
-            is_dry = (bathy .>= 0.0) .| (z_cur .< bathy)
+            # Immersed cells: non-finite bathymetry, dry land (bathy >= 0), or below seabed
+            is_dry = .!isfinite.(bathy) .| (bathy .>= 0.0) .| (z_cur .< bathy)
             out[is_dry] .= NaN
-        elseif any(out .!= 0.0)
-            out[out .== 0.0] .= NaN
         end
         return out
     end
 
+    extract_2d(arr3d::AbstractArray{<:Real, 3}, scale::Real = 1.0) = begin
+        mat = bottom ? _bottom_wet_slice(arr3d, depths_vec, bathy) :
+                       mask_dry(Float64.(arr3d[:, :, k]))
+        return scale == 1.0 ? mat : mat .* scale
+    end
+
     if variable in (:salinity, :S, :sal)
-        return (mask_dry(Float64.(hydro_frame.salinity[:, :, k])), :haline, "Practical Salinity (PSU)")
+        sal_mat = isnothing(hydro_frame.salinity) ?
+            fill(NaN, length(hydro_frame.lons), length(hydro_frame.lats)) :
+            extract_2d(hydro_frame.salinity)
+        return (sal_mat, :haline, "Practical Salinity (PSU)")
     elseif variable in (:temperature, :T, :temp, :theta)
-        return (mask_dry(Float64.(hydro_frame.temperature[:, :, k])), :thermal, "Temperature (°C)")
+        return (extract_2d(hydro_frame.temperature), :thermal, "Temperature (°C)")
     elseif variable in (:advection, :speed, :current, :velocity, :u_h)
-        return (mask_dry(Float64.(hydro_frame.speed[:, :, k] .* 100.0)), :viridis, "Current Speed |u_h| (cm s⁻¹)")
+        return (extract_2d(hydro_frame.speed, 100.0), :viridis, "Current Speed |u_h| (cm s⁻¹)")
+    elseif variable in (:u, :u_velocity)
+        return (extract_2d(hydro_frame.u, 100.0), :balance, "Zonal Velocity u (cm s⁻¹)")
+    elseif variable in (:v, :v_velocity)
+        return (extract_2d(hydro_frame.v, 100.0), :balance, "Meridional Velocity v (cm s⁻¹)")
+    elseif variable in (:salinity_stratification, :dS_dz)
+        return (extract_2d(hydro_frame.salinity_stratification), :viridis, "Salinity Gradient ∂S/∂z (PSU m⁻¹)")
     elseif variable in (:diffusion, :diffusivity, :kappa, :eddy_diffusion)
-        return (mask_dry(Float64.(hydro_frame.diffusion[:, :, k] .* 10000.0)), :turbid, "Eddy Diffusivity κ (10⁻⁴ m² s⁻¹)")
+        return (extract_2d(hydro_frame.diffusion, 10000.0), :turbid, "Eddy Diffusivity κ (10⁻⁴ m² s⁻¹)")
     elseif variable in (:viscosity, :nu, :eddy_viscosity)
-        return (mask_dry(Float64.(hydro_frame.viscosity[:, :, k] .* 10000.0)), :deep, "Eddy Viscosity ν (10⁻⁴ m² s⁻¹)")
+        return (extract_2d(hydro_frame.viscosity, 10000.0), :deep, "Eddy Viscosity ν (10⁻⁴ m² s⁻¹)")
     elseif variable in (:density, :rho)
-        return (mask_dry(Float64.(hydro_frame.density[:, :, k])), :dense, "Potential Density (kg m⁻³)")
+        return (extract_2d(hydro_frame.density), :dense, "Potential Density (kg m⁻³)")
     elseif variable in (:stratification, :N2)
-        return (mask_dry(Float64.(hydro_frame.stratification[:, :, k] .* 10000.0)), :ice, "Stratification N² (10⁻⁴ s⁻²)")
+        return (extract_2d(hydro_frame.stratification, 10000.0), :ice, "Stratification N² (10⁻⁴ s⁻²)")
     elseif variable in (:richardson, :Ri)
-        return (mask_dry(Float64.(hydro_frame.richardson_number[:, :, k])), :spectral, "Richardson Number Ri")
+        return (extract_2d(hydro_frame.richardson_number), :spectral, "Richardson Number Ri")
     elseif variable in (:vorticity, :zeta)
         vort_mat = ndims(hydro_frame.vorticity) == 2 ?
-            Float64.(hydro_frame.vorticity[:, :]) :
-            Float64.(hydro_frame.vorticity[:, :, k])
-        return (mask_dry(vort_mat .* 100000.0), :balance, "Relative Vorticity ζ (10⁻⁵ s⁻¹)")
+            mask_dry(Float64.(hydro_frame.vorticity[:, :])) .* 100000.0 :
+            extract_2d(hydro_frame.vorticity, 100000.0)
+        return (vort_mat, :balance, "Relative Vorticity ζ (10⁻⁵ s⁻¹)")
     elseif variable in (:elevation, :eta, :ssh)
-        return (Float64.(hydro_frame.elevation .* 100.0), :delta, "Sea Surface Elevation η (cm)")
+        elev_mat = isnothing(hydro_frame.elevation) ?
+            fill(NaN, length(hydro_frame.lons), length(hydro_frame.lats)) :
+            Float64.(hydro_frame.elevation .* 100.0)
+        bathy_el = hasproperty(hydro_frame, :bathymetry) ? hydro_frame.bathymetry : nothing
+        if bathy_el !== nothing && size(bathy_el) == size(elev_mat)
+            for j in axes(elev_mat, 2), i in axes(elev_mat, 1)
+                if !isfinite(bathy_el[i, j]) || bathy_el[i, j] >= 0.0
+                    elev_mat[i, j] = NaN
+                end
+            end
+        end
+        return (elev_mat, :delta, "Sea Surface Elevation η (cm)")
     elseif variable in (:w, :vertical_velocity)
-        return (mask_dry(Float64.(hydro_frame.w[:, :, k] .* 1000.0)), :curl, "Vertical Velocity w (mm s⁻¹)")
+        return (extract_2d(hydro_frame.w, 1000.0), :curl, "Vertical Velocity w (mm s⁻¹)")
     else
-        return (mask_dry(Float64.(hydro_frame.speed[:, :, k] .* 100.0)), :viridis, "Current Speed |u_h| (cm s⁻¹)")
+        error("Unsupported frame variable: $(variable)")
     end
 end
 

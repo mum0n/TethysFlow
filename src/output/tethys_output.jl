@@ -1,6 +1,4 @@
-# ==============================================================================
-#  geodata_output.jl -- the simulated output as a Tethys store
-# ==============================================================================
+# --- tethys_output.jl: Zarr output callback and store writer ---
 #
 #  Why this exists. A run's output used to reach the larval half as a JLD2 archive plus a
 #  sidecar file, and the reader had to know Oceananigans' storage layout to interpret it
@@ -26,7 +24,6 @@
 #  store itself, as axis values. A reader no longer needs a second file stating halos and face
 #  extents, because the same information reaches it as coordinates it can interpolate
 #  against. The store is self-describing.
-# ==============================================================================
 
 using Oceananigans
 using Oceananigans.Units
@@ -73,9 +70,36 @@ function build_zarr_compressor(;
         @warn "Unsupported compression codec '$(codec)'; defaulting to 'zstd'."
         cname = "zstd"
     end
-    clevel = min(max(Int(level), 0), 9)
-    shuf = min(max(Int(shuffle), 0), 2)
-    return Zarr.BloscCompressor(0, clevel, cname, shuf)
+    0 <= level <= 9 || throw(ArgumentError("Compression level must be in 0..9, got $(level)."))
+    0 <= shuffle <= 2 || throw(ArgumentError("Compression shuffle must be in 0..2, got $(shuffle)."))
+    return Zarr.BloscCompressor(0, Int(level), cname, Int(shuffle))
+end
+
+const DEFAULT_MANTISSA_BITS = 12
+
+"""
+    bitround_float32!(A::AbstractArray{Float32}, keep_bits::Int = DEFAULT_MANTISSA_BITS)
+
+Round `Float32` values in-place to `keep_bits` significand (mantissa) bits using
+round-to-nearest-even, leaving `NaN`, `Inf`, and `0` unchanged.
+"""
+function bitround_float32!(
+    A::AbstractArray{Float32},
+    keep_bits::Int = DEFAULT_MANTISSA_BITS
+)
+    (keep_bits >= 23 || keep_bits < 1) && return A
+    drop = 23 - keep_bits
+    half_ulp = UInt32(1) << (drop - 1)
+    mask = ~((UInt32(1) << drop) - UInt32(1))
+    @inbounds for i in eachindex(A)
+        v = A[i]
+        isfinite(v) || continue
+        u = reinterpret(UInt32, v)
+        u_lsb = (u >> drop) & UInt32(1)
+        u_rounded = (u + (half_ulp - UInt32(1)) + u_lsb) & mask
+        A[i] = reinterpret(Float32, u_rounded)
+    end
+    return A
 end
 
 """
@@ -86,7 +110,7 @@ end
     )
 
 Update compressor configuration in `.zarray` files for active variables in an existing
-Zarr store, ensuring that subsequent chunks are compressed with the updated codec and level.
+Zarr store so subsequent chunks use the updated codec and compression level.
 """
 function _update_existing_store_compressor!(
     store_path::AbstractString,
@@ -97,15 +121,15 @@ function _update_existing_store_compressor!(
         zarr_file = joinpath(store_path, name, ".zarray")
         if isfile(zarr_file)
             try
-                meta = JSON3.read(read(zarr_file, String), Dict{String, Any})
-                if haskey(meta, "compressor") && meta["compressor"] isa Dict
-                    meta["compressor"]["id"] = "blosc"
-                    meta["compressor"]["cname"] = compressor.cname
-                    meta["compressor"]["clevel"] = compressor.clevel
-                    meta["compressor"]["shuffle"] = compressor.shuffle
-                    open(zarr_file, "w") do f
-                        JSON3.write(f, meta)
-                    end
+                raw = read(zarr_file, String)
+                updated = replace(
+                    raw,
+                    r"\"clevel\"\s*:\s*\d+" => "\"clevel\":$(compressor.clevel)",
+                    r"\"cname\"\s*:\s*\"[^\"]+\"" => "\"cname\":\"$(compressor.cname)\"",
+                    r"\"shuffle\"\s*:\s*-?\d+" => "\"shuffle\":$(compressor.shuffle)"
+                )
+                if updated != raw
+                    write(zarr_file, updated)
                 end
             catch err
                 @warn "Could not update .zarray compressor for $(name): $(err)"
@@ -114,16 +138,57 @@ function _update_existing_store_compressor!(
     end
 end
 
+"""
+    _ensure_store_fill_values!(
+        store_path::AbstractString,
+        field_names::Vector{String}
+    )
+
+Ensure `.zarray` metadata files in `store_path` specify explicit `fill_value` entries
+(`"NaN"` for 4D floating-point fields and `-1.0` for `time`) rather than `null`, preventing
+`Zarr.jl` from throwing `ArgumentError` when reading or writing partial tail chunks.
+"""
+function _ensure_store_fill_values!(
+    store_path::AbstractString,
+    field_names::Vector{String}
+)
+    for name in field_names
+        zarr_file = joinpath(store_path, name, ".zarray")
+        if isfile(zarr_file)
+            try
+                raw = read(zarr_file, String)
+                updated = replace(raw, r"\"fill_value\"\s*:\s*null" => "\"fill_value\":\"NaN\"")
+                if updated != raw
+                    write(zarr_file, updated)
+                end
+            catch
+            end
+        end
+    end
+    time_zarr = joinpath(store_path, "time", ".zarray")
+    if isfile(time_zarr)
+        try
+            raw = read(time_zarr, String)
+            updated = replace(raw, r"\"fill_value\"\s*:\s*null" => "\"fill_value\":-1.0")
+            if updated != raw
+                write(time_zarr, updated)
+            end
+        catch
+        end
+    end
+    return nothing
+end
+
 
 """
-    GeodataOutputCallback
+    TethysOutputCallback
 
 An Oceananigans `Callback` that writes the ocean state into a store at each firing.
 
 One store per run, appended to at each interval, so a long simulation writes incrementally
 rather than holding its history in memory and losing it on a crash.
 
-That store is a **Tethys** store -- the variables are a `GeoDataset`'s, with their axes and
+That store is a **Tethys** store -- the variables are a `TethysDataset`'s, with their axes and
 dimension records, opened once at the first output and written into slice by slice. This is
 what makes a reader use `load_dataset` and the dataset's own `.variables`/`.dims` rather than
 walking Zarr: an earlier version wrote each interval to `T/<m>/`, and Tethys's Zarr reader
@@ -134,12 +199,12 @@ dataset and every consumer -- the larval half and the figures -- hand-rolled its
 is built at the first output and the same dataset is written into at every later one, so the
 callback must remember the handle it opened.
 """
-mutable struct GeodataOutputCallback
+mutable struct TethysOutputCallback
     store::String
     output_dir::String
     field_names::Vector{String}
     written::Base.RefValue{Int}
-    store_ds::Union{GeoDataset, Nothing}
+    store_ds::Union{TethysDataset, Nothing}
     # The store's own time array, held from the group it was opened with. `nothing` until the
     # first output, because the store does not exist until then.
     time_array::Union{Zarr.ZArray, Nothing}
@@ -150,6 +215,8 @@ mutable struct GeodataOutputCallback
     interval::Float64
     # Spin-up interval in seconds. Time-slices prior to this are excluded from storage.
     spinup_seconds::Float64
+    # Optional ISO-8601 calendar epoch corresponding to simulation time t = 0.
+    time_origin_iso::String
     # Optional maximum water depth (m) to archive. Depths deeper than this (e.g. > 400 m)
     # are subsampled out to reduce vertical array volume by up to 50% for epipelagic larval drift.
     max_save_depth::Float64
@@ -165,10 +232,16 @@ mutable struct GeodataOutputCallback
     sin_gamma::Union{Matrix{Float32}, Nothing}
     target_lons::Union{Vector{Float64}, Nothing}
     target_lats::Union{Vector{Float64}, Nothing}
+    # Cached model interior coordinate vectors (x, y, z) to avoid repeated GPU-to-CPU copies
+    raw_ax_cache::Any
+    # In-memory chunk write buffer for stores with multi-step time chunks (chunk_t > 1),
+    # eliminating 24x read-decompress-modify-recompress amplification on partial chunk writes
+    chunk_buffers::Dict{String, Tuple{Int, Int, Int, Array{Float32, 4}}}
+    pending_times::Vector{Tuple{Int, Float64}}
 end
 
 """
-    GeodataOutputCallback(output_dir, interval, model; fields = ("u","v","w","T"),
+    TethysOutputCallback(output_dir, interval, model; fields = ("u","v","w","T"),
                           resume = false, spinup_seconds = 0.0, max_save_depth = Inf,
                           compressor = nothing, projection = nothing, domain_lon = nothing,
                           domain_lat = nothing, target_lons = nothing, target_lats = nothing,
@@ -180,9 +253,10 @@ When `projection` is supplied for a planar model and `reproject = true`, flow fi
 immersed seabed bathymetry are reprojected onto a regular geographic WGS84 `(lon, lat)` grid,
 and velocity vectors are unrotated to true geographic East and North directions.
 """
-function GeodataOutputCallback(output_dir::AbstractString, interval::Real,
+function TethysOutputCallback(output_dir::AbstractString, interval::Real,
                                model; fields::Tuple = ("u", "v", "w", "T"),
                                resume::Bool = false, spinup_seconds::Real = 0.0,
+                               time_origin_iso::AbstractString = "",
                                max_save_depth::Real = Inf,
                                compressor = nothing,
                                projection = nothing,
@@ -215,6 +289,9 @@ function GeodataOutputCallback(output_dir::AbstractString, interval::Real,
     end
     is_planar_grid = base_g !== nothing && base_g isa Oceananigans.Grids.RectilinearGrid
 
+    raw_ax_cached = (model !== nothing && hasproperty(model, :grid)) ?
+        _field_arrays(model) : nothing
+
     if reproject && is_planar_grid && projection !== nothing && Tethys.is_planar(projection)
         if target_lons !== nothing && target_lats !== nothing
             tlons = Float64.(collect(target_lons))
@@ -227,11 +304,10 @@ function GeodataOutputCallback(output_dir::AbstractString, interval::Real,
                 grid_geographic_bounds(model.grid; projection = projection)
             end
 
-            raw_ax_init = _field_arrays(model)
-            nx_raw = length(raw_ax_init.x)
-            ny_raw = length(raw_ax_init.y)
-            dx = nx_raw > 1 ? abs(raw_ax_init.x[end] - raw_ax_init.x[1]) / (nx_raw - 1) : 2000.0
-            dy = ny_raw > 1 ? abs(raw_ax_init.y[end] - raw_ax_init.y[1]) / (ny_raw - 1) : 2000.0
+            nx_raw = length(raw_ax_cached.x)
+            ny_raw = length(raw_ax_cached.y)
+            dx = nx_raw > 1 ? abs(raw_ax_cached.x[end] - raw_ax_cached.x[1]) / (nx_raw - 1) : 2000.0
+            dy = ny_raw > 1 ? abs(raw_ax_cached.y[end] - raw_ax_cached.y[1]) / (ny_raw - 1) : 2000.0
 
             mid_lat = 0.5 * (bounds_lat[1] + bounds_lat[2])
             dlon = dx / (111_320.0 * cos(deg2rad(mid_lat)))
@@ -244,11 +320,10 @@ function GeodataOutputCallback(output_dir::AbstractString, interval::Real,
             tlats = collect(range(min(bounds_lat...), max(bounds_lat...), length = n_lat))
         end
 
-        raw_ax_init = _field_arrays(model)
-        nx_raw = length(raw_ax_init.x)
-        ny_raw = length(raw_ax_init.y)
-        dx_grid = nx_raw > 1 ? abs(raw_ax_init.x[end] - raw_ax_init.x[1]) / (nx_raw - 1) : 2000.0
-        dy_grid = ny_raw > 1 ? abs(raw_ax_init.y[end] - raw_ax_init.y[1]) / (ny_raw - 1) : 2000.0
+        nx_raw = length(raw_ax_cached.x)
+        ny_raw = length(raw_ax_cached.y)
+        dx_grid = nx_raw > 1 ? abs(raw_ax_cached.x[end] - raw_ax_cached.x[1]) / (nx_raw - 1) : 2000.0
+        dy_grid = ny_raw > 1 ? abs(raw_ax_cached.y[end] - raw_ax_cached.y[1]) / (ny_raw - 1) : 2000.0
         extent_x = dx_grid * nx_raw
         extent_y = dy_grid * ny_raw
 
@@ -268,10 +343,49 @@ function GeodataOutputCallback(output_dir::AbstractString, interval::Real,
         end
     end
 
-    return GeodataOutputCallback(store, output_dir, collect(String.(fields)), Ref(start),
+    return TethysOutputCallback(store, output_dir, collect(String.(fields)), Ref(start),
                                  nothing, nothing, Float64(interval), Float64(spinup_seconds),
+                                 String(time_origin_iso),
                                  Float64(max_save_depth), compressor, projection,
-                                 rep_grid, cos_g, sin_g, tlons, tlats)
+                                 rep_grid, cos_g, sin_g, tlons, tlats,
+                                 raw_ax_cached,
+                                 Dict{String, Tuple{Int, Int, Int, Array{Float32, 4}}}(),
+                                 Tuple{Int, Float64}[])
+end
+
+"""
+    flush_output_callback!(cb::TethysOutputCallback)
+    flush_output_callback!(sim::Oceananigans.Simulation)
+
+Flush any in-memory buffered multi-step Zarr chunks and time coordinates in `cb` to disk.
+"""
+function flush_output_callback!(cb::TethysOutputCallback)
+    ds = cb.store_ds
+    isnothing(ds) && return nothing
+    for (name, (_, c_start, c_end, buf)) in cb.chunk_buffers
+        if haskey(ds.variables, name)
+            ds.variables[name].data[:, :, :, c_start:c_end] = buf
+        end
+    end
+    empty!(cb.chunk_buffers)
+    if !isnothing(cb.time_array) && !isempty(cb.pending_times)
+        for (idx, t_val) in cb.pending_times
+            cb.time_array[idx] = t_val
+        end
+        empty!(cb.pending_times)
+    end
+    return nothing
+end
+
+function flush_output_callback!(sim::Oceananigans.Simulation)
+    if hasproperty(sim, :callbacks)
+        for cb_wrapper in values(sim.callbacks)
+            if hasproperty(cb_wrapper, :func) && cb_wrapper.func isa TethysOutputCallback
+                flush_output_callback!(cb_wrapper.func)
+            end
+        end
+    end
+    return nothing
 end
 
 # Checkpoint round-trips. Oceananigans' `restore_prognostic_state!` recurses through the
@@ -282,9 +396,9 @@ end
 # records the write position -- so restore is an honest no-op. Both signatures are defined
 # because older checkpoints serialise the callback struct itself, while current
 # Oceananigans stores whatever `prognostic_state` returns (here, nothing).
-Oceananigans.prognostic_state(::GeodataOutputCallback) = nothing
-Oceananigans.restore_prognostic_state!(::GeodataOutputCallback, ::Nothing) = nothing
-Oceananigans.restore_prognostic_state!(::GeodataOutputCallback, ::GeodataOutputCallback) = nothing
+Oceananigans.prognostic_state(::TethysOutputCallback) = nothing
+Oceananigans.restore_prognostic_state!(::TethysOutputCallback, ::Nothing) = nothing
+Oceananigans.restore_prognostic_state!(::TethysOutputCallback, ::TethysOutputCallback) = nothing
 
 """
     _interval_count(sim, cb) -> Int
@@ -302,7 +416,7 @@ function _interval_count(sim::Oceananigans.Simulation, cb)
 end
 
 """
-    _build_store_dataset(store, ax, names, nt, model) -> GeoDataset
+    _build_store_dataset(store, ax, names, nt, model) -> TethysDataset
 
 The run's output store, created with its final shape and filled a slice at a time.
 
@@ -328,10 +442,16 @@ a reader that went looking for it found nothing.
 function _build_store_dataset(store::AbstractString, ax, names::Vector{String}, nt::Int,
                               model; compressor = nothing,
                               reprojection_grid = nothing,
-                              raw_ax = nothing)
+                              raw_ax = nothing,
+                              bottom_height::Union{Nothing, AbstractMatrix{<:Real}} = nothing,
+                              is_planar::Union{Nothing, Bool} = nothing,
+                              spinup_seconds::Real = 0.0,
+                              time_origin_iso::AbstractString = "")
     is_reprojected = reprojection_grid !== nothing
     is_planar_grid = false
-    if !is_reprojected && model !== nothing && hasproperty(model, :grid)
+    if is_planar !== nothing
+        is_planar_grid = is_planar
+    elseif !is_reprojected && model !== nothing && hasproperty(model, :grid)
         base = hasproperty(model.grid, :underlying_grid) ? model.grid.underlying_grid : model.grid
         is_planar_grid = base isa Oceananigans.Grids.RectilinearGrid
     end
@@ -366,13 +486,25 @@ function _build_store_dataset(store::AbstractString, ax, names::Vector{String}, 
     dim_names = (is_planar_grid && !is_reprojected) ?
         ["x", "y", "depth", "time"] : ["lon", "lat", "depth", "time"]
 
-    chunk_t = min(nt, 24)
+    # Chunk across time (up to 8 snapshots per group) so Blosc+Zstd exploits
+    # temporal correlation while `cb.chunk_buffers` avoids read-modify-write overhead.
+    chunk_t = min(8, max(1, nt))
     target_chunks = (nx, ny, nz, chunk_t)
 
     variables = [(name, (nx, ny, nz, nt), dim_names, target_chunks)
                  for name in names]
 
-    attrs = run_metadata(model; reprojection_grid = reprojection_grid, raw_ax = raw_ax)
+    attrs = run_metadata(
+        model;
+        reprojection_grid = reprojection_grid,
+        raw_ax = raw_ax,
+        spinup_seconds = spinup_seconds,
+        time_origin_iso = time_origin_iso
+    )
+    if bottom_height !== nothing && !haskey(attrs, "bottom_height")
+        attrs["bottom_height"] = collect(Float64, vec(bottom_height))
+        attrs["bottom_height_shape"] = [size(bottom_height, 1), size(bottom_height, 2)]
+    end
     for (k, v) in Tethys.coordinate_system_attributes(crs)
         attrs[k] = v
     end
@@ -391,6 +523,7 @@ function _build_store_dataset(store::AbstractString, ax, names::Vector{String}, 
                                  attrs = attrs,
                                  variables = variables,
                                  compressor = compressor)
+    _ensure_store_fill_values!(String(store), names)
 
     # Reopened for write, because the callback writes into this dataset's arrays:
     # `load_dataset` defaults to read-only, and of the Zarr modes only `"w"` hands out a
@@ -417,9 +550,8 @@ function _model_field(model, name::AbstractString)
     name == "u" && return model.velocities.u
     name == "v" && return model.velocities.v
     name == "w" && return model.velocities.w
-    (name == "T" || name == "S") || error("unknown field $(name)")
     sym = Symbol(name)
-    !hasproperty(model.tracers, sym) &&
+    hasproperty(model.tracers, sym) ||
         error("The model carries no '$(name)' tracer, so the store cannot carry one.")
     return getproperty(model.tracers, sym)
 end
@@ -442,10 +574,11 @@ figures -- holds one grid and needs no knowledge of staggering at all.
 """
 function _to_centres(arr::AbstractArray{T, 3}, grid_shape::Tuple{Int, Int, Int}) where {T}
     out = arr
+    half = T(0.5)
     for d in 1:3
         if size(out, d) == grid_shape[d] + 1
-            out = 0.5 .* (selectdim(out, d, 1:(size(out, d) - 1)) .+
-                          selectdim(out, d, 2:size(out, d)))
+            out = half .* (selectdim(out, d, 1:(size(out, d) - 1)) .+
+                           selectdim(out, d, 2:size(out, d)))
         end
     end
     size(out) == grid_shape || error(
@@ -488,13 +621,9 @@ function _field_arrays(model)
         c = extract_grid_coordinates(base)
         return (x = Float64.(c.lons), y = Float64.(c.lats), z = Float64.(c.depths))
     end
-    # Metric/rectilinear grid (the unit tests): Cartesian horizontal centres in metres, halo
-    # stripped, with the vertical centre from `znode` as above. `_host_copy` rather than a
-    # comprehension over the range, for the reason in its docstring.
-    ix = (base.Hx + 1):(base.Hx + base.Nx)
-    iy = (base.Hy + 1):(base.Hy + base.Ny)
-    x = Float64.(_host_copy(base.xᶜᵃᵃ)[ix])
-    y = Float64.(_host_copy(base.yᵃᶜᵃ)[iy])
+    # Metric/rectilinear grid: strip halos using 1-based interior indices on OffsetArrays.
+    x = Float64.(base.xᶜᵃᵃ[1:base.Nx])
+    y = Float64.(base.yᵃᶜᵃ[1:base.Ny])
     # The vertical centres must come from one whole-array host transfer, matching x/y above:
     # calling `znode(k, base, Center())` per level scalar-indexes the GPU-side node offset
     # array on every call and aborts with "Scalar indexing is disallowed" the first time this
@@ -505,25 +634,40 @@ function _field_arrays(model)
     return (x = x, y = y, z = z)
 end
 
-function (cb::GeodataOutputCallback)(sim::Oceananigans.Simulation)
+"""
+    _is_written_time_slot(val::Float64, idx::Int) -> Bool
+
+Return `true` when `val` at 1-based index `idx` of the store's `time` coordinate
+represents a previously written simulation timestamp rather than an untouched template
+placeholder (`Float64(idx)` or negative/NaN sentinel).
+"""
+@inline function _is_written_time_slot(val::Float64, idx::Int)
+    return isfinite(val) && val >= 0.0 && val != Float64(idx)
+end
+
+function (cb::TethysOutputCallback)(sim::Oceananigans.Simulation)
     model = sim.model
     t = Float64(model.clock.time)
     if t < cb.spinup_seconds
         return nothing
     end
-    m = if cb.interval > 0.0
+    m = if cb.interval > 0.0 && Float64(sim.stop_time) >= cb.interval
+        max(1, round(Int, (t - cb.spinup_seconds) / cb.interval) + 1)
+    elseif cb.interval > 0.0
         calc_m = max(1, round(Int, (t - cb.spinup_seconds) / cb.interval) + 1)
         max(calc_m, cb.written[])
     else
         cb.written[]
     end
 
-    # The interior cell centres, resolved from the model's own grid, so the store states where
-    # its cells are on Earth rather than leaving a reader to guess from an index.
-    raw_ax = _field_arrays(model)
-    # If max_save_depth is specified (e.g. 400m), filter depth axis to epipelagic/mesopelagic layers
-    # to save up to 50% array volume for larval drift studies. Note: depths in Oceananigans are negative (z <= 0)
-    # or positive down. We check abs.(z) <= cb.max_save_depth.
+    # Resolve interior cell centres from the model grid so geographic coordinates are recorded
+    # alongside array indices.
+    if cb.raw_ax_cache === nothing
+        cb.raw_ax_cache = _field_arrays(model)
+    end
+    raw_ax = cb.raw_ax_cache
+    # Restrict stored levels to abs.(z) <= max_save_depth (Oceananigans z <= 0)
+    # to reduce Zarr volume when deep abyssal layers are not needed.
     z_indices = if isfinite(cb.max_save_depth) && cb.max_save_depth > 0.0
         findall(z -> abs(z) <= cb.max_save_depth, raw_ax.z)
     else
@@ -537,39 +681,65 @@ function (cb::GeodataOutputCallback)(sim::Oceananigans.Simulation)
     end
 
     fields = Dict{String, Any}()
-    for name in cb.field_names
+    c_shape = _grid_shape_for_centres(raw_ax)
+    z_sub = raw_ax.z[z_indices]
+    mask_seabed! = (arr, seabed) -> begin
+        seabed === nothing && return arr
+        nx_s, ny_s, nz_s = size(arr)
+        @inbounds for k in 1:nz_s
+            zk = z_sub[k]
+            for j in 1:ny_s, i in 1:nx_s
+                bh = seabed[i, j]
+                if zk < bh || bh >= 0.0
+                    arr[i, j, k] = NaN32
+                end
+            end
+        end
+        return arr
+    end
+    raw_seabed = cb.reprojection_grid === nothing ?
+        seabed_from_model(model; reprojection_grid = nothing, raw_ax = raw_ax) : nothing
+    sample_centred = name -> begin
         f = _model_field(model, name)
         # `u` is on x-faces, `v` on y-faces, `w` on z-faces: Oceananigans' own staggering. They
         # are averaged onto cell centres here, in one `_to_centres` call, so the store holds
         # every field on the one grid its dimension records describe -- and a reader does not
         # have to know about staggering to read the store.
-        centred = Float32.(_to_centres(Array{Float32}(interior(f)),
-                                       _grid_shape_for_centres(raw_ax)))
-        fields[name] = length(z_indices) < length(raw_ax.z) ? centred[:, :, z_indices] : centred
+        centred = _to_centres(Array{Float32}(interior(f)), c_shape)
+        sub_arr = length(z_indices) < length(raw_ax.z) ? centred[:, :, z_indices] : centred
+        raw_seabed !== nothing && mask_seabed!(sub_arr, raw_seabed)
+        sub_arr
+    end
+    for name in cb.field_names
+        fields[name] = sample_centred(name)
     end
 
     if cb.reprojection_grid !== nothing
         # Reproject velocity fields and unrotate them to true East/North directions
         has_u = haskey(fields, "u")
         has_v = haskey(fields, "v")
-        if has_u && has_v && cb.cos_gamma !== nothing && cb.sin_gamma !== nothing
+        if (has_u || has_v) && cb.cos_gamma !== nothing && cb.sin_gamma !== nothing
+            u_raw = has_u ? fields["u"] : sample_centred("u")
+            v_raw = has_v ? fields["v"] : sample_centred("v")
             u_geo = Tethys.reproject_to_geographic(
-                fields["u"], raw_ax.x, raw_ax.y, cb.reprojection_grid; fill_value = NaN32
+                u_raw, raw_ax.x, raw_ax.y, cb.reprojection_grid; fill_value = NaN32
             )
             v_geo = Tethys.reproject_to_geographic(
-                fields["v"], raw_ax.x, raw_ax.y, cb.reprojection_grid; fill_value = NaN32
+                v_raw, raw_ax.x, raw_ax.y, cb.reprojection_grid; fill_value = NaN32
             )
-            nz_sub = size(u_geo, 3)
-            for k in 1:nz_sub
-                @views u_k = u_geo[:, :, k]
-                @views v_k = v_geo[:, :, k]
-                u_rot = @. u_k * cb.cos_gamma - v_k * cb.sin_gamma
-                v_rot = @. u_k * cb.sin_gamma + v_k * cb.cos_gamma
-                u_geo[:, :, k] = u_rot
-                v_geo[:, :, k] = v_rot
+            nx_sub, ny_sub, nz_sub = size(u_geo)
+            cos_g = cb.cos_gamma
+            sin_g = cb.sin_gamma
+            @inbounds for k in 1:nz_sub, j in 1:ny_sub, i in 1:nx_sub
+                uk = u_geo[i, j, k]
+                vk = v_geo[i, j, k]
+                cg = cos_g[i, j]
+                sg = sin_g[i, j]
+                u_geo[i, j, k] = uk * cg - vk * sg
+                v_geo[i, j, k] = uk * sg + vk * cg
             end
-            fields["u"] = u_geo
-            fields["v"] = v_geo
+            has_u && (fields["u"] = u_geo)
+            has_v && (fields["v"] = v_geo)
         elseif has_u
             fields["u"] = Tethys.reproject_to_geographic(
                 fields["u"], raw_ax.x, raw_ax.y, cb.reprojection_grid; fill_value = NaN32
@@ -586,6 +756,12 @@ function (cb::GeodataOutputCallback)(sim::Oceananigans.Simulation)
                 fields[name], raw_ax.x, raw_ax.y, cb.reprojection_grid; fill_value = NaN32
             )
         end
+        rep_seabed = seabed_from_model(model; reprojection_grid = cb.reprojection_grid, raw_ax = raw_ax)
+        if rep_seabed !== nothing
+            for name in cb.field_names
+                mask_seabed!(fields[name], rep_seabed)
+            end
+        end
     end
 
     ds = cb.store_ds
@@ -600,18 +776,23 @@ function (cb::GeodataOutputCallback)(sim::Oceananigans.Simulation)
         st = output_zarr_path(cb.output_dir)
         if ispath(st)
             old_ds = Tethys.load_dataset(st; backend = :zarr)
-            old_shape = size(old_ds.variables[cb.field_names[1]].data)
+            has_all_fields = all(name -> haskey(old_ds.variables, name), cb.field_names)
             expected_nx = length(ax.x)
             expected_ny = length(ax.y)
-            if old_shape[1] != expected_nx || old_shape[2] != expected_ny
-                @warn "Existing store spatial shape $(old_shape[1:2]) does not match target grid $(expected_nx)x$(expected_ny); resetting store."
+            expected_nz = length(ax.z)
+            old_shape = has_all_fields ? size(old_ds.variables[cb.field_names[1]].data) : (0, 0, 0, 0)
+            if !has_all_fields || old_shape[1] != expected_nx || old_shape[2] != expected_ny || old_shape[3] != expected_nz
+                @warn "Existing store fields or spatial shape $(old_shape[1:3]) does not match target grid $(expected_nx)x$(expected_ny)x$(expected_nz); resetting store."
                 rm(st; recursive = true, force = true)
                 ds = _build_store_dataset(st, ax, cb.field_names, nt, sim.model;
                                           compressor = cb.compressor,
                                           reprojection_grid = cb.reprojection_grid,
-                                          raw_ax = raw_ax)
+                                          raw_ax = raw_ax,
+                                          spinup_seconds = cb.spinup_seconds,
+                                          time_origin_iso = cb.time_origin_iso)
                 cb.store_ds = ds
             else
+                _ensure_store_fill_values!(st, cb.field_names)
                 old_nt = old_shape[4]
                 if old_nt < nt
                     g = Zarr.zopen(st, "w")
@@ -622,7 +803,14 @@ function (cb::GeodataOutputCallback)(sim::Oceananigans.Simulation)
                         end
                     end
                     if haskey(g.arrays, "time")
+                        old_times = collect(Float64, g.arrays["time"][1:old_nt])
                         Zarr.resize!(g.arrays["time"], nt)
+                        new_times = Vector{Float64}(undef, nt)
+                        new_times[1:old_nt] = old_times
+                        for idx in (old_nt + 1):nt
+                            new_times[idx] = Float64(idx)
+                        end
+                        g.arrays["time"][1:nt] = new_times
                     end
                 end
                 if !isnothing(cb.compressor) && cb.compressor isa Zarr.BloscCompressor
@@ -635,7 +823,9 @@ function (cb::GeodataOutputCallback)(sim::Oceananigans.Simulation)
             ds = _build_store_dataset(st, ax, cb.field_names, nt, sim.model;
                                       compressor = cb.compressor,
                                       reprojection_grid = cb.reprojection_grid,
-                                      raw_ax = raw_ax)
+                                      raw_ax = raw_ax,
+                                      spinup_seconds = cb.spinup_seconds,
+                                      time_origin_iso = cb.time_origin_iso)
             cb.store_ds = ds
         end
     end
@@ -654,20 +844,82 @@ function (cb::GeodataOutputCallback)(sim::Oceananigans.Simulation)
     # `time` lives on the model's clock, not on the Simulation: `Simulation` has no `clock`
     # field, and reaching for one is a FieldError at the first write.
     t = Float64(sim.model.clock.time)
-    nt_store = size(ds.variables[cb.field_names[1]].data, 4)
+    zvar_first = ds.variables[cb.field_names[1]].data
+    nt_store = size(zvar_first, 4)
     if m > nt_store
         @warn "Output time $(prettytime(t)) maps to slice index $(m) > store capacity $(nt_store); skipping write."
         return nothing
     end
-    for (name, arr) in fields
-        ds.variables[name].data[:, :, :, m] = arr
+    chunk_t = (zvar_first isa Zarr.ZArray && length(zvar_first.metadata.chunks) >= 4) ?
+        zvar_first.metadata.chunks[4] : 1
+    if chunk_t <= 1
+        for (name, arr) in fields
+            bitround_float32!(arr, DEFAULT_MANTISSA_BITS)
+            ds.variables[name].data[:, :, :, m] = arr
+        end
+        cb.time_array[m] = t
+    else
+        c_idx = fld(m - 1, chunk_t) + 1
+        c_start = (c_idx - 1) * chunk_t + 1
+        c_end = min(nt_store, c_idx * chunk_t)
+        c_len = c_end - c_start + 1
+        local_m = m - c_start + 1
+        is_chunk_end = (m == c_end) || (t >= Float64(sim.stop_time) - 0.5 * max(cb.interval, 1.0))
+
+        # Check whether the target chunk already holds committed slices on disk
+        chunk_has_existing = (local_m > 1) ||
+            _is_written_time_slot(Float64(cb.time_array[c_start]), c_start)
+
+        for (name, arr) in fields
+            zvar = ds.variables[name].data
+            if haskey(cb.chunk_buffers, name) && cb.chunk_buffers[name][1] != c_idx
+                # Flush previous chunk before advancing to the new chunk
+                _, prev_start, prev_end, prev_buf = cb.chunk_buffers[name]
+                zvar[:, :, :, prev_start:prev_end] = prev_buf
+            end
+            buf = if haskey(cb.chunk_buffers, name) && cb.chunk_buffers[name][1] == c_idx
+                cb.chunk_buffers[name][4]
+            elseif !chunk_has_existing
+                new_buf = fill(NaN32, size(arr, 1), size(arr, 2), size(arr, 3), c_len)
+                cb.chunk_buffers[name] = (c_idx, c_start, c_end, new_buf)
+                new_buf
+            else
+                existing_buf = try
+                    Array{Float32, 4}(zvar[:, :, :, c_start:c_end])
+                catch
+                    fill(NaN32, size(arr, 1), size(arr, 2), size(arr, 3), c_len)
+                end
+                cb.chunk_buffers[name] = (c_idx, c_start, c_end, existing_buf)
+                existing_buf
+            end
+            bitround_float32!(arr, DEFAULT_MANTISSA_BITS)
+            buf[:, :, :, local_m] = arr
+            if is_chunk_end
+                zvar[:, :, :, c_start:c_end] = buf
+            end
+        end
+        push!(cb.pending_times, (m, t))
+        if is_chunk_end
+            for (idx, t_val) in cb.pending_times
+                cb.time_array[idx] = t_val
+            end
+            empty!(cb.pending_times)
+        end
     end
-    # The time coordinate goes through the store's own array, not through `ds.coords[:time]`:
-    # Tethys's Zarr reader materialises a coordinate into a plain host `Vector` when it opens
-    # a store, so writing there would update memory the next read never sees. This is the one
-    # array Tethys's read path cannot write back, and it is a coordinate rather than science,
-    # so it is the one place a backend call belongs.
-    cb.time_array[m] = t
+    # If resuming from a checkpoint earlier than the last written slice in the Zarr store,
+    # reset any trailing written timestamps beyond `m` so `store_interval_count` stays monotonic.
+    if m < nt_store
+        next_t = Float64(cb.time_array[m + 1])
+        if _is_written_time_slot(next_t, m + 1) && next_t > t
+            t_vec = collect(Float64, cb.time_array[:])
+            for idx in (m + 1):length(t_vec)
+                if _is_written_time_slot(t_vec[idx], idx)
+                    t_vec[idx] = -1.0
+                end
+            end
+            cb.time_array[1:length(t_vec)] = t_vec
+        end
+    end
     cb.written[] = m + 1
     return nothing
 end
@@ -696,6 +948,7 @@ function attach_output_callback!(sim, output_dir::AbstractString;
                                  fields::Tuple = ("u", "v", "w", "T"),
                                  schedule = nothing, resume::Bool = false,
                                  spinup_seconds::Real = 0.0,
+                                 time_origin_iso::AbstractString = "",
                                  max_save_depth::Real = Inf,
                                  compressor = nothing,
                                  projection = nothing,
@@ -707,8 +960,9 @@ function attach_output_callback!(sim, output_dir::AbstractString;
     if isnothing(schedule)
         schedule = Oceananigans.TimeInterval(6 * 3600.0)
     end
-    cb = GeodataOutputCallback(output_dir, schedule.interval, sim.model; fields = fields,
+    cb = TethysOutputCallback(output_dir, schedule.interval, sim.model; fields = fields,
                                resume = resume, spinup_seconds = spinup_seconds,
+                               time_origin_iso = time_origin_iso,
                                max_save_depth = max_save_depth,
                                compressor = compressor,
                                projection = projection,
@@ -761,7 +1015,6 @@ function seabed_from_model(model; reprojection_grid = nothing, raw_ax = nothing)
     ib = g.immersed_boundary
     (hasproperty(ib, :bottom_height) && !isnothing(ib.bottom_height)) || return nothing
     Hx, Hy, Nx, Ny = g.Hx, g.Hy, g.Nx, g.Ny
-    # Extract interior seabed elements from underlying parent array without halo offset
     raw_seabed = Matrix{Float64}(
         parent(_host_copy(ib.bottom_height))[(Hx + 1):(Hx + Nx), (Hy + 1):(Hy + Ny), 1]
     )
@@ -796,11 +1049,17 @@ like data. A flat list plus a shape is unambiguous whatever the writer does with
 `model` is `nothing` for a store that is not a simulation's -- the stitched mosaic --
 and such a store simply has no seabed to record.
 """
-function run_metadata(model; reprojection_grid = nothing, raw_ax = nothing)
+function run_metadata(model; reprojection_grid = nothing, raw_ax = nothing,
+                      spinup_seconds::Real = 0.0,
+                      time_origin_iso::AbstractString = "")
     attrs = Dict{String, Any}(
         "title" => "Realized hydrodynamic simulation",
         "created_utc" => string(Dates.now(Dates.UTC)),
+        "spinup_seconds" => Float64(spinup_seconds),
     )
+    if !isempty(time_origin_iso)
+        attrs["time_origin_iso"] = String(time_origin_iso)
+    end
     seabed = seabed_from_model(model; reprojection_grid = reprojection_grid, raw_ax = raw_ax)
     if !isnothing(seabed)
         attrs["bottom_height"] = collect(Float64, vec(seabed))
@@ -817,8 +1076,8 @@ end
         blend_lon_range::Tuple{Real, Real} = (-63.5, -63.0)
     ) -> String
 
-Stitch two complementary regional hydrodynamic Zarr stores into a unified,
-spatially continuous domain mosaic covering the entire Scotian Shelf.
+Stitch two overlapping regional hydrodynamic Zarr stores into a single,
+spatially continuous domain mosaic covering the Scotian Shelf.
 
 # Mathematical Formulation
 Across the zonal transition zone ``\\lambda \\in [\\lambda_1, \\lambda_2]``,
@@ -837,12 +1096,95 @@ preserves mass conservation across the shelf mosaic.
 # Inputs
 - `tile_west_path`: Absolute path to Western Scotian Shelf Zarr store.
 - `tile_east_path`: Absolute path to Eastern Scotian Shelf Zarr store.
-- `output_path`: Absolute destination path for the unified Zarr mosaic.
+- `output_path`: Absolute destination path for the merged Zarr mosaic.
 - `blend_lon_range`: Longitudinal interval ``(\\lambda_1, \\lambda_2)`` in degrees East.
 
 # Outputs
 - `output_path`: Path to the generated mosaic Zarr store.
 """
+function _axis_bracket(coords::AbstractVector{Float64}, q::Float64)
+    n = length(coords)
+    if n == 0 || q < coords[1] || q > coords[end]
+        return 0, 0, 0.0
+    end
+    if n == 1
+        return 1, 1, 0.0
+    end
+    idx = searchsortedlast(coords, q)
+    i0 = max(1, min(idx, n - 1))
+    i1 = i0 + 1
+    denom = coords[i1] - coords[i0]
+    w = denom > 0.0 ? (q - coords[i0]) / denom : 0.0
+    return i0, i1, w
+end
+
+function _bilinear_interp_nan(
+    arr::AbstractMatrix,
+    xs::AbstractVector{Float64},
+    ys::AbstractVector{Float64},
+    x::Float64,
+    y::Float64
+)
+    i0, i1, wx = _axis_bracket(xs, x)
+    j0, j1, wy = _axis_bracket(ys, y)
+    (i0 == 0 || j0 == 0) && return NaN
+    c00 = Float64(arr[i0, j0])
+    c10 = Float64(arr[i1, j0])
+    c01 = Float64(arr[i0, j1])
+    c11 = Float64(arr[i1, j1])
+    acc = 0.0
+    wsum = 0.0
+    for (v, w) in ((c00, (1.0 - wx) * (1.0 - wy)),
+                   (c10, wx * (1.0 - wy)),
+                   (c01, (1.0 - wx) * wy),
+                   (c11, wx * wy))
+        if isfinite(v) && w > 0.0
+            acc += v * w
+            wsum += w
+        end
+    end
+    return wsum > 0.0 ? acc / wsum : NaN
+end
+
+function _trilinear_interp_nan(
+    arr::AbstractArray{<:Any, 3},
+    xs::AbstractVector{Float64},
+    ys::AbstractVector{Float64},
+    zs::AbstractVector{Float64},
+    x::Float64,
+    y::Float64,
+    z::Float64
+)
+    i0, i1, wx = _axis_bracket(xs, x)
+    j0, j1, wy = _axis_bracket(ys, y)
+    k0, k1, wz = _axis_bracket(zs, z)
+    (i0 == 0 || j0 == 0 || k0 == 0) && return NaN32
+    acc = 0.0
+    wsum = 0.0
+    for (kk, wk) in ((k0, 1.0 - wz), (k1, wz)),
+        (jj, wj) in ((j0, 1.0 - wy), (j1, wy)),
+        (ii, wi) in ((i0, 1.0 - wx), (i1, wx))
+        w = wi * wj * wk
+        w > 0.0 || continue
+        v = Float64(arr[ii, jj, kk])
+        if isfinite(v)
+            acc += v * w
+            wsum += w
+        end
+    end
+    return wsum > 0.0 ? Float32(acc / wsum) : NaN32
+end
+
+function _extract_attrs_bottom_height(attrs)
+    (haskey(attrs, "bottom_height") && haskey(attrs, "bottom_height_shape")) || return nothing
+    shp = attrs["bottom_height_shape"]
+    length(shp) == 2 || return nothing
+    nx, ny = Int(shp[1]), Int(shp[2])
+    flat = Float64.(attrs["bottom_height"])
+    length(flat) == nx * ny || return nothing
+    return reshape(flat, nx, ny)
+end
+
 function stitch_shelf_domains(
     tile_west_path::AbstractString,
     tile_east_path::AbstractString;
@@ -851,32 +1193,62 @@ function stitch_shelf_domains(
 )
     isdir(tile_west_path) || error("Western tile store not found: $(tile_west_path)")
     isdir(tile_east_path) || error("Eastern tile store not found: $(tile_east_path)")
+    (abspath(output_path) != abspath(tile_west_path) &&
+     abspath(output_path) != abspath(tile_east_path)) ||
+        throw(ArgumentError("output_path cannot overwrite an input tile store"))
 
     ds_w = Tethys.load_dataset(tile_west_path; backend = :zarr)
     ds_e = Tethys.load_dataset(tile_east_path; backend = :zarr)
 
-    # Resolve coordinates
-    lon_w = Float64.(ds_w.coords[:lon].data)
-    lat_w = Float64.(ds_w.coords[:lat].data)
+    # Resolve coordinates (supporting both :lon/:lat and planar :x/:y stores)
+    is_planar_w = get(ds_w.attrs, "grid_type", "") == "planar_rectilinear" ||
+                  (haskey(ds_w.coords, :x) && !haskey(ds_w.coords, :lon))
+    is_planar_e = get(ds_e.attrs, "grid_type", "") == "planar_rectilinear" ||
+                  (haskey(ds_e.coords, :x) && !haskey(ds_e.coords, :lon))
+    is_planar_w == is_planar_e || throw(ArgumentError(
+        "Cannot stitch tiles with mismatched coordinate systems ($(is_planar_w ? :planar : :geographic) vs $(is_planar_e ? :planar : :geographic))"
+    ))
+    x_sym_w = haskey(ds_w.coords, :lon) ? :lon : :x
+    y_sym_w = haskey(ds_w.coords, :lat) ? :lat : :y
+    x_sym_e = haskey(ds_e.coords, :lon) ? :lon : :x
+    y_sym_e = haskey(ds_e.coords, :lat) ? :lat : :y
+    x_sym_w == x_sym_e || throw(ArgumentError(
+        "Cannot stitch tiles with mismatched coordinate systems ($(x_sym_w) vs $(x_sym_e))"
+    ))
+    lon_w = Float64.(ds_w.coords[x_sym_w].data)
+    lat_w = Float64.(ds_w.coords[y_sym_w].data)
     z_w   = Float64.(ds_w.coords[:depth].data)
-    t_w   = Float64.(ds_w.coords[:time].data)
+    t_w_all = Float64.(ds_w.coords[:time].data)
 
-    lon_e = Float64.(ds_e.coords[:lon].data)
-    lat_e = Float64.(ds_e.coords[:lat].data)
+    lon_e = Float64.(ds_e.coords[x_sym_e].data)
+    lat_e = Float64.(ds_e.coords[y_sym_e].data)
     z_e   = Float64.(ds_e.coords[:depth].data)
-    t_e   = Float64.(ds_e.coords[:time].data)
+    t_e_all = Float64.(ds_e.coords[:time].data)
+
+    nw = store_interval_count(tile_west_path)
+    ne = store_interval_count(tile_east_path)
+    t_w = nw > 0 ? t_w_all[1:min(nw, length(t_w_all))] : Float64[]
+    t_e = ne > 0 ? t_e_all[1:min(ne, length(t_e_all))] : Float64[]
 
     # Harmonise spatial coordinates
     λ1, λ2 = Float64(blend_lon_range[1]), Float64(blend_lon_range[2])
+    λ1 < λ2 || throw(ArgumentError("blend_lon_range requires λ1 < λ2, got ($λ1, $λ2)"))
     lon_west_sub = filter(x -> x < λ1, lon_w)
     lon_east_sub = filter(x -> x > λ2, lon_e)
-    lon_overlap = filter(x -> λ1 <= x <= λ2, lon_e)
+    lon_overlap = unique(vcat(
+        filter(x -> λ1 <= x <= λ2, lon_w),
+        filter(x -> λ1 <= x <= λ2, lon_e)
+    ))
     lon_mosaic = sort(unique(vcat(lon_west_sub, lon_overlap, lon_east_sub)))
 
     lat_mosaic = sort(unique(vcat(lat_w, lat_e)))
     z_mosaic = sort(unique(vcat(z_w, z_e)))
-    t_common = intersect(t_w, t_e)
-    isempty(t_common) && (t_common = t_w)
+    valid_t_w = [t for t in t_w if isfinite(t) && t >= 0.0]
+    valid_t_e = [t for t in t_e if isfinite(t) && t >= 0.0]
+    t_common = intersect(valid_t_w, valid_t_e)
+    isempty(t_common) && error(
+        "Western and eastern tile stores have no overlapping timestamps to stitch."
+    )
 
     field_names = collect(intersect(keys(ds_w.variables), keys(ds_e.variables)))
     println("Stitching domains into mosaic: $(length(lon_mosaic))×$(length(lat_mosaic))×$(length(z_mosaic)) grid...")
@@ -884,10 +1256,39 @@ function stitch_shelf_domains(
     ax = (x = lon_mosaic, y = lat_mosaic, z = z_mosaic)
     nt = length(t_common)
 
+    nx_m, ny_m, nz_m = length(lon_mosaic), length(lat_mosaic), length(z_mosaic)
+    bh_w = _extract_attrs_bottom_height(ds_w.attrs)
+    bh_e = _extract_attrs_bottom_height(ds_e.attrs)
+    bh_m = nothing
+    if bh_w !== nothing || bh_e !== nothing
+        bh_m = fill(0.0, nx_m, ny_m)
+        for (i, lon) in enumerate(lon_mosaic)
+            w_blend = lon <= λ1 ? 0.0 : (lon >= λ2 ? 1.0 : (lon - λ1) / (λ2 - λ1))
+            for (j, lat) in enumerate(lat_mosaic)
+                vw_b = bh_w !== nothing ? _bilinear_interp_nan(bh_w, lon_w, lat_w, lon, lat) : NaN
+                ve_b = bh_e !== nothing ? _bilinear_interp_nan(bh_e, lon_e, lat_e, lon, lat) : NaN
+                bh_m[i, j] = if isfinite(vw_b) && isfinite(ve_b)
+                    (1.0 - w_blend) * vw_b + w_blend * ve_b
+                elseif isfinite(vw_b)
+                    vw_b
+                elseif isfinite(ve_b)
+                    ve_b
+                else
+                    0.0
+                end
+            end
+        end
+    end
+
     rm(output_path, recursive = true, force = true)
     mkpath(dirname(output_path))
 
-    ds_mosaic = _build_store_dataset(output_path, ax, field_names, nt, nothing)
+    mosaic_planar = is_planar_w && is_planar_e
+    ds_mosaic = _build_store_dataset(
+        output_path, ax, field_names, nt, nothing;
+        bottom_height = bh_m,
+        is_planar = mosaic_planar
+    )
 
     g = Zarr.zopen(output_path, "w")
     t_arr = g.arrays["time"]
@@ -895,6 +1296,7 @@ function stitch_shelf_domains(
         t_arr[m] = t_val
     end
 
+    buf = Array{Float32}(undef, nx_m, ny_m, nz_m)
     for var_name in field_names
         vw = ds_w.variables[var_name].data
         ve = ds_e.variables[var_name].data
@@ -904,8 +1306,8 @@ function stitch_shelf_domains(
             idx_w = findfirst(==(t_val), t_w)
             idx_e = findfirst(==(t_val), t_e)
 
-            slice_w = !isnothing(idx_w) ? vw[:, :, :, idx_w] : vw[:, :, :, 1]
-            slice_e = !isnothing(idx_e) ? ve[:, :, :, idx_e] : ve[:, :, :, 1]
+            slice_w = vw[:, :, :, idx_w]
+            slice_e = ve[:, :, :, idx_e]
 
             for (i, lon) in enumerate(lon_mosaic)
                 w_blend = if lon <= λ1
@@ -916,32 +1318,22 @@ function stitch_shelf_domains(
                     (lon - λ1) / (λ2 - λ1)
                 end
 
-                iw = argmin(abs.(lon_w .- lon))
-                ie = argmin(abs.(lon_e .- lon))
+                for (j, lat) in enumerate(lat_mosaic), (k, z) in enumerate(z_mosaic)
+                    val_w = _trilinear_interp_nan(slice_w, lon_w, lat_w, z_w, lon, lat, z)
+                    val_e = _trilinear_interp_nan(slice_e, lon_e, lat_e, z_e, lon, lat, z)
 
-                for (j, lat) in enumerate(lat_mosaic)
-                    jw = argmin(abs.(lat_w .- lat))
-                    je = argmin(abs.(lat_e .- lat))
-
-                    for (k, z) in enumerate(z_mosaic)
-                        kw = argmin(abs.(z_w .- z))
-                        ke = argmin(abs.(z_e .- z))
-
-                        val_w = Float32(slice_w[iw, jw, kw])
-                        val_e = Float32(slice_e[ie, je, ke])
-
-                        out_var[i, j, k, m] = if isnan(val_w) && !isnan(val_e)
-                            val_e
-                        elseif isnan(val_e) && !isnan(val_w)
-                            val_w
-                        elseif isnan(val_w) && isnan(val_e)
-                            Float32(NaN)
-                        else
-                            Float32((1.0 - w_blend) * val_w + w_blend * val_e)
-                        end
+                    buf[i, j, k] = if isnan(val_w) && !isnan(val_e)
+                        val_e
+                    elseif isnan(val_e) && !isnan(val_w)
+                        val_w
+                    elseif isnan(val_w) && isnan(val_e)
+                        NaN32
+                    else
+                        Float32((1.0 - w_blend) * val_w + w_blend * val_e)
                     end
                 end
             end
+            out_var[:, :, :, m] = buf
         end
     end
 

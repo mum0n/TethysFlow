@@ -58,8 +58,6 @@ tidal harmonics, air-sea heat fluxes, and Lagrangian snow crab
   - No extension: treated as directory for JLD2 files (legacy behavior)
 - `storage_backend::String`: Storage backend for larval data ("zarr" or "geoparquet").
 - `config_file::String`: Source configuration file path.
-- `bathy_source::String`: Which bathymetry product to ingest; the run always reads the product
-  named here rather than choosing between a real and a synthetic mode.
 - `inshore_depth::Float64`: Water depth at the landward edge of the domain in meters
   (positive depth, e.g. 20.0 m).
 - `shelf_slope::Float64`: Total seabed relief / rise across the shelf in meters
@@ -83,7 +81,7 @@ tidal harmonics, air-sea heat fluxes, and Lagrangian snow crab
 - `vertical_break_depth::Float64`: Shelf-slope break depth separating upper refined
   stratum from deep basin in meters (positive depth, e.g. 200.0 or 400.0 m).
 - `vertical_grid_file::String`: Path to CSV file specifying vertical layer boundary faces.
-- `atmospheric_source::Symbol`: Atmospheric forcing provider (:era5, :synthetic, :climatology).
+- `atmospheric_source::Symbol`: Atmospheric forcing provider (:era5, :open_meteo, :cds, :era5_climatology, :mhw, :synthetic).
 - `ocean_boundary_source::Symbol`: Open boundary hydrographic data provider (:glorys12v1, :synthetic).
   See the field comments for the full accepted set.
 - `obc_type::Symbol`: Lateral open boundary formulation (:flather_chapman, :radiation, :clamped).
@@ -240,7 +238,7 @@ struct HydrodynamicOptions
     #                     real size of the M2 and S2 tides, which is what makes the spring-neap
     #                     cycle (big tides every two weeks) come out right.
     #     "tpxo9"         The same product, named more briefly.
-    #     "analytic"      Tide shapes made up from a single number you supply. No download, and
+    #     "analytic"      Analytic tide shapes from a single user-supplied amplitude. No download, and
     #                     no detail across space, so tides are the same everywhere in the
     #                     domain. Fine for checking the machinery, not for a real tide.
     #
@@ -290,7 +288,7 @@ struct HydrodynamicOptions
     anim_variable            :: Symbol
     anim_fps                 :: Int
     anim_format              :: String
-    anim_depth               :: Float64
+    anim_depth               :: Union{Float64, Symbol}
     anim_overlay_particles   :: Bool
     anim_output_path         :: String
     # Lateral boundary relaxation parameters (Price & Aumont 2011)
@@ -333,6 +331,17 @@ struct HydrodynamicOptions
     lat_center               :: Float64  # reference center latitude for rotated frame
     extent_x_km              :: Float64  # along-frame extent in km (if rotated)
     extent_y_km              :: Float64  # cross-frame extent in km (if rotated)
+    coriolis_latitude        :: Float64  # reference latitude for Coriolis parameter (°N)
+    target_wave_cfl          :: Float64  # target barotropic gravity-wave CFL
+    obs_bottom_temperature_file :: String # optional CSV path for bottom temperature obs
+    obs_profile_file         :: String   # optional CSV path for profile observations
+    obs_assimilation_method  :: Symbol   # :none | :nudging | :optimal_interpolation
+    obs_nudging_tau          :: Float64  # observation nudging timescale (s)
+    obs_qc_vmin              :: Float64  # minimum valid observation value
+    obs_qc_vmax              :: Float64  # maximum valid observation value
+    obs_B                    :: Float64  # background error variance for OI
+    obs_R                    :: Float64  # observation error variance for OI
+    turbulence_closure       :: Symbol   # :smagorinsky | :catke | :nemotke
 end
 
 function HydrodynamicOptions(;
@@ -397,14 +406,14 @@ function HydrodynamicOptions(;
     enable_checkpoint     :: Bool = true,
     checkpoint_prefix     :: AbstractString = "",
     checkpoint_schedule   :: Real = 0.0,
-    output_schedule_seconds :: Real = 3600.0,
+    output_schedule_seconds :: Real = 21600.0,
     progress_schedule_seconds :: Real = 1800.0,
     max_save_depth        :: Real = Inf,
     compression_codec     :: AbstractString = "zstd",
     compression_level     :: Integer = 7,
     compression_shuffle   :: Integer = 1,
     checkpoint_dir        :: AbstractString = "",
-    checkpoint_cleanup    :: Bool = true,
+    checkpoint_cleanup    :: Bool = false,
     checkpoint_keep       :: Integer = 3,
     auto_restart             :: Bool = true,
     overwrite                :: Bool = false,
@@ -440,7 +449,7 @@ function HydrodynamicOptions(;
     anim_variable            :: Symbol = :dashboard,
     anim_fps                 :: Int = 10,
     anim_format              :: AbstractString = "mp4",
-    anim_depth               :: Real = -2.5,
+    anim_depth               :: Union{Real, Symbol} = -2.5,
     anim_overlay_particles   :: Bool = false,
     anim_output_path         :: AbstractString = "",
     boundary_method          :: Symbol = :relaxation,
@@ -453,7 +462,7 @@ function HydrodynamicOptions(;
     horizontal_viscosity     :: Real = 100.0,
     horizontal_diffusivity   :: Real = 100.0,
     bathy_smoothing_passes   :: Integer = 4,
-    max_dt                   :: Real = 600.0,
+    max_dt                   :: Real = 300.0,
     settlement_stochastic    :: Bool = true,
     cv_molt                  :: Real = 0.25,
     cv_mortality             :: Real = 0.25,
@@ -468,7 +477,18 @@ function HydrodynamicOptions(;
     lon_center               :: Real = (domain_lon[1] + domain_lon[2]) / 2.0,
     lat_center               :: Real = (domain_lat[1] + domain_lat[2]) / 2.0,
     extent_x_km              :: Real = 0.0,
-    extent_y_km              :: Real = 0.0
+    extent_y_km              :: Real = 0.0,
+    coriolis_latitude        :: Real = 44.5,
+    target_wave_cfl          :: Real = 0.20,
+    obs_bottom_temperature_file :: AbstractString = "",
+    obs_profile_file         :: AbstractString = "",
+    obs_assimilation_method  :: Symbol = :none,
+    obs_nudging_tau          :: Real = 3600.0,
+    obs_qc_vmin              :: Real = -5.0,
+    obs_qc_vmax              :: Real = 40.0,
+    obs_B                    :: Real = 1.0,
+    obs_R                    :: Real = 1.0,
+    turbulence_closure       :: Symbol = :smagorinsky
 )
     resolved_cp_prefix = if !isempty(strip(checkpoint_prefix)) && checkpoint_prefix != "checkpoint"
         String(checkpoint_prefix)
@@ -588,7 +608,7 @@ function HydrodynamicOptions(;
         anim_variable,
         anim_fps,
         String(anim_format),
-        Float64(anim_depth),
+        anim_depth isa Symbol ? anim_depth : Float64(anim_depth),
         anim_overlay_particles,
         String(anim_output_path),
         boundary_method,
@@ -616,7 +636,18 @@ function HydrodynamicOptions(;
         Float64(lon_center),
         Float64(lat_center),
         Float64(extent_x_km),
-        Float64(extent_y_km)
+        Float64(extent_y_km),
+        Float64(coriolis_latitude),
+        Float64(target_wave_cfl),
+        String(obs_bottom_temperature_file),
+        String(obs_profile_file),
+        obs_assimilation_method,
+        Float64(obs_nudging_tau),
+        Float64(obs_qc_vmin),
+        Float64(obs_qc_vmax),
+        Float64(obs_B),
+        Float64(obs_R),
+        Symbol(lowercase(strip(String(turbulence_closure))))
     )
 end
 
@@ -693,5 +724,17 @@ struct HydrodynamicConfig
     lat_center               :: Float64
     extent_x_km              :: Float64
     extent_y_km              :: Float64
+    turbulence_closure       :: Symbol
+    horizontal_viscosity     :: Float64
+    horizontal_diffusivity   :: Float64
+    bathy_smoothing_passes   :: Int
+    surface_heat_flux        :: Float64
+    sst_damping_coefficient  :: Float64
+    sst_target               :: Float64
+    boundary_method          :: Symbol
+    active_boundaries        :: Vector{Symbol}
+    s2_u_amp                 :: Float64
+    s2_v_amp                 :: Float64
+    tidal_placement          :: Symbol
 end
 

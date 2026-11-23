@@ -85,6 +85,53 @@ using Zarr
     @test length(i_blend) >= 1
     @test all(5.0f0 .<= T_data[i_blend, :, :, :] .<= 15.0f0)
 
+    # Invalid reversed blend_lon_range must raise ArgumentError
+    @test_throws ArgumentError stitch_shelf_domains(
+        tile_w_path, tile_e_path;
+        output_path = mosaic_path,
+        blend_lon_range = (-62.0, -64.0)
+    )
+
+    # Verify bottom_height preservation and unwritten time slot exclusion
+    g_w = Zarr.zopen(tile_w_path, "w")
+    g_w.attrs["bottom_height"] = fill(-100.0, length(lon_w) * length(lat_w))
+    g_w.attrs["bottom_height_shape"] = [length(lon_w), length(lat_w)]
+    open(joinpath(tile_w_path, ".zattrs"), "w") do io
+        JSON3.write(io, g_w.attrs)
+    end
+    g_w.arrays["time"][2] = NaN # mark slot 2 as unwritten
+    mosaic_bh_path = joinpath(test_dir, "mosaic_bh.zarr")
+    stitch_shelf_domains(
+        tile_w_path, tile_e_path;
+        output_path = mosaic_bh_path,
+        blend_lon_range = (-63.5, -63.0)
+    )
+    ds_bh = Tethys.load_dataset(mosaic_bh_path; backend = :zarr)
+    @test length(ds_bh.coords[:time].data) == 1
+    @test haskey(ds_bh.attrs, "bottom_height")
+    @test haskey(ds_bh.attrs, "bottom_height_shape")
+
+    # Mixed CRS (geographic vs planar) and overwriting input tile must raise ArgumentError
+    tile_planar_path = joinpath(test_dir, "tile_planar.zarr")
+    TethysFlow._build_store_dataset(
+        tile_planar_path,
+        (x = [0.0, 1000.0], y = [0.0, 1000.0], z = [-5.0]),
+        ["u", "T"],
+        1,
+        nothing;
+        is_planar = true
+    )
+    gp = Zarr.zopen(tile_planar_path, "w")
+    gp.arrays["time"][1] = 0.0
+    @test_throws ArgumentError stitch_shelf_domains(
+        tile_w_path, tile_planar_path;
+        output_path = joinpath(test_dir, "mosaic_mixed.zarr")
+    )
+    @test_throws ArgumentError stitch_shelf_domains(
+        tile_w_path, tile_e_path;
+        output_path = tile_w_path
+    )
+
     # Clean up temporary test files
     rm(test_dir, recursive = true, force = true)
 end

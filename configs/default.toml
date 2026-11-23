@@ -131,8 +131,8 @@ compression_shuffle = 1       # Blosc shuffle mode: 1 = byte shuffle, 2 = bit sh
 
 [runtype]
 # Execution hardware and reproducibility
-use_gpu = true                # Enable NVIDIA CUDA GPU acceleration
-fallback_to_cpu = false       # Reject silent degradation to CPU if GPU requested
+use_gpu = false               # Default to CPU for portable demonstration runs
+fallback_to_cpu = true        # Allow CPU fallback if GPU is requested without CUDA
 seed = 42                     # Master RNG seed
 
 [observations]

@@ -101,16 +101,27 @@ function _clip_polyline(lons, lats, window)
     isempty(inside) && return Vector{Int}[]
 
     runs = Vector{Int}[]
-    current = Int[inside[1]]
-    for k in 2:length(inside)
-        if inside[k] == inside[k - 1] + 1
-            push!(current, inside[k])
+    current = Int[]
+    n_pts = length(lons)
+    for k in eachindex(inside)
+        idx = inside[k]
+        if isempty(current)
+            idx > 1 && push!(current, idx - 1)
+            push!(current, idx)
+        elseif idx == current[end] + 1
+            push!(current, idx)
         else
+            current[end] < n_pts && push!(current, current[end] + 1)
             push!(runs, current)
-            current = Int[inside[k]]
+            current = Int[]
+            idx > 1 && push!(current, idx - 1)
+            push!(current, idx)
         end
     end
-    push!(runs, current)
+    if !isempty(current)
+        current[end] < n_pts && push!(current, current[end] + 1)
+        push!(runs, current)
+    end
     return runs
 end
 
@@ -124,7 +135,7 @@ end
         bathymetry_data::Union{Nothing, NamedTuple} = nothing,
         title::AbstractString = "Ocean Hydrodynamic Advection Velocity Field",
         output_path::Union{Nothing, AbstractString} = "outputs/hydrodynamic_advection.png",
-        quiver_stride::Int = 2,
+        quiver_stride::Union{Nothing, Int} = nothing,
         colormap::Symbol = :turbo
     ) -> Figure
 
@@ -150,7 +161,7 @@ Flow orientation angle:
 - `bathymetry_data`: Optional background elevation dataset.
 - `title`: Figure title.
 - `output_path`: Destination file path.
-- `quiver_stride`: Spatial subsampling step for vector arrows.
+- `quiver_stride`: Spatial subsampling step for vector arrows (`nothing` auto-scales to grid size).
 - `colormap`: CairoMakie colormap symbol (default `:turbo`).
 - `domain_lon`, `domain_lat`: Optional exact axis bounds; defaults to the data extent.
 
@@ -166,7 +177,7 @@ function plot_hydrodynamic_advection(
     bathymetry_data::Union{Nothing, NamedTuple} = nothing,
     title::AbstractString = "Ocean Hydrodynamic Advection Velocity Field",
     output_path::Union{Nothing, AbstractString} = "outputs/hydrodynamic_advection.png",
-    quiver_stride::Int = 2,
+    quiver_stride::Union{Nothing, Int} = nothing,
     colormap::Symbol = :turbo,
     coastline::Union{Nothing, AbstractVector{<:NamedTuple}} = nothing,
     domain_lon::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
@@ -185,9 +196,14 @@ function plot_hydrodynamic_advection(
     depth_m = hydro.depth_m
     t_hr = round(hydro.time_seconds / 3600.0, digits = 1)
 
-    u_k = hydro.u[:, :, k]
-    v_k = hydro.v[:, :, k]
-    spd_k = hydro.speed[:, :, k] .* 100.0
+    u_k = copy(Float64.(hydro.u[:, :, k]))
+    v_k = copy(Float64.(hydro.v[:, :, k]))
+    spd_k = copy(Float64.(hydro.speed[:, :, k] .* 100.0))
+    if !isnothing(hydro.bathymetry) && size(hydro.bathymetry) == size(spd_k)
+        mask_bathy!(u_k, hydro.bathymetry, k; z_val = depth_m)
+        mask_bathy!(v_k, hydro.bathymetry, k; z_val = depth_m)
+        mask_bathy!(spd_k, hydro.bathymetry, k; z_val = depth_m)
+    end
 
     fig = Figure(size = (980, 720), fontsize = 13)
     ax = Axis(
@@ -198,7 +214,8 @@ function plot_hydrodynamic_advection(
     )
 
     hm = heatmap!(ax, lons, lats, spd_k, colormap = colormap;
-                   colorrange = _field_colorrange(spd_k))
+                   colorrange = _field_colorrange(spd_k),
+                   nan_color = :transparent)
     Colorbar(fig[1, 2], hm, label = "Current Speed (|u_h|, cm/s)")
 
     if !isnothing(bathymetry_data) && hasproperty(bathymetry_data, :elevation)
@@ -217,30 +234,38 @@ function plot_hydrodynamic_advection(
     ny = length(lats)
     pts = Point2f[]
     dirs = Vec2f[]
-    step_x = max(1, quiver_stride)
-    step_y = max(1, quiver_stride)
+    auto_stride = quiver_stride === nothing ? max(2, round(Int, max(nx, ny) / 36)) :
+                  max(1, quiver_stride)
+    step_x = auto_stride
+    step_y = auto_stride
 
     for i in 1:step_x:nx, j in 1:step_y:ny
         u_val = u_k[i, j]
         v_val = v_k[i, j]
-        if !isnan(u_val) && !isnan(v_val)
+        if isfinite(u_val) && isfinite(v_val)
             push!(pts, Point2f(lons[i], lats[j]))
-            push!(dirs, Vec2f(u_val * 0.4, v_val * 0.4))
+            push!(dirs, Vec2f(u_val, v_val))
         end
     end
 
     if !isempty(pts)
+        max_mag = maximum(d -> hypot(d[1], d[2]), dirs)
+        if max_mag > 0.0f0
+            span = max(abs(Float64(lons[end] - lons[1])), abs(Float64(lats[end] - lats[1])))
+            scale = Float32((0.0525 * span) / max_mag)
+            dirs .= [Vec2f(d[1] * scale, d[2] * scale) for d in dirs]
+        end
         if isdefined(Makie, :arrows2d!)
             arrows2d!(
                 ax, pts, dirs,
-                tipwidth = 6, tiplength = 10, lengthscale = 1.0,
-                tipcolor = :white, shaftcolor = :white
+                tipwidth = 5, tiplength = 8, lengthscale = 1.0,
+                tipcolor = (:white, 0.85), shaftcolor = (:white, 0.85)
             )
         else
             arrows!(
                 ax, pts, dirs,
-                tipwidth = 6, tiplength = 10, lengthscale = 1.0,
-                tipcolor = :white, shaftcolor = :white
+                tipwidth = 5, tiplength = 8, lengthscale = 1.0,
+                tipcolor = (:white, 0.85), shaftcolor = (:white, 0.85)
             )
         end
     end
@@ -314,10 +339,14 @@ function plot_hydrodynamic_tracers(
     depth_m = hydro.depth_m
     t_hr = round(hydro.time_seconds / 3600.0, digits = 1)
 
-    t_mat = hydro.temperature[:, :, k]
+    t_mat = copy(Float64.(hydro.temperature[:, :, k]))
     # A record without a salinity is drawn as no data, not as a constant: a panel of
     # invented salinity reads as an observation.
-    s_mat = field_or_nan(hydro, :salinity)[:, :, k]
+    s_mat = copy(Float64.(field_or_nan(hydro, :salinity)[:, :, k]))
+    if !isnothing(hydro.bathymetry) && size(hydro.bathymetry) == size(t_mat)
+        mask_bathy!(t_mat, hydro.bathymetry, k; z_val = depth_m)
+        mask_bathy!(s_mat, hydro.bathymetry, k; z_val = depth_m)
+    end
 
     fig = Figure(size = (1180, 540), fontsize = 12)
 
@@ -426,8 +455,12 @@ function plot_hydrodynamic_stratification(
     depth_m = hydro.depth_m
     t_hr = round(hydro.time_seconds / 3600.0, digits = 1)
 
-    n2_mat = hydro.stratification[:, :, k] .* 10000.0 # 10^-4 s^-2
-    s_mat  = field_or_nan(hydro, :salinity)[:, :, k]
+    n2_mat = copy(Float64.(hydro.stratification[:, :, k] .* 10000.0)) # 10^-4 s^-2
+    s_mat  = copy(Float64.(field_or_nan(hydro, :salinity)[:, :, k]))
+    if !isnothing(hydro.bathymetry) && size(hydro.bathymetry) == size(n2_mat)
+        mask_bathy!(n2_mat, hydro.bathymetry, k; z_val = depth_m)
+        mask_bathy!(s_mat, hydro.bathymetry, k; z_val = depth_m)
+    end
 
     # Default representative shelf stations if not provided
     station_list = if !isnothing(stations) && !isempty(stations)
@@ -450,7 +483,8 @@ function plot_hydrodynamic_stratification(
         ylabel = "Latitude (°N)"
     )
     hm1 = heatmap!(ax1, lons, lats, n2_mat, colormap = :ice;
-                     colorrange = _field_colorrange(n2_mat))
+                     colorrange = _field_colorrange(n2_mat),
+                     nan_color = :transparent)
     Colorbar(fig[1, 2], hm1, label = "N² (10⁻⁴ s⁻²)")
 
     # Panel 2: Practical Salinity S
@@ -461,7 +495,8 @@ function plot_hydrodynamic_stratification(
         ylabel = "Latitude (°N)"
     )
     hm2 = heatmap!(ax2, lons, lats, s_mat, colormap = :viridis;
-                     colorrange = _field_colorrange(s_mat))
+                     colorrange = _field_colorrange(s_mat),
+                     nan_color = :transparent)
     Colorbar(fig[1, 4], hm2, label = "Salinity (PSU)")
 
     # Panel 3: Vertical 1D Profiles at stations
@@ -478,7 +513,7 @@ function plot_hydrodynamic_stratification(
     for (st_idx, st) in enumerate(station_list)
         c_lon = st.lon
         c_lat = st.lat
-        st_name = hasproperty(st, :name) ? st.name : "Station \$(st_idx)"
+        st_name = hasproperty(st, :name) ? st.name : "Station $(st_idx)"
         col = colors[mod1(st_idx, length(colors))]
         mkr = markers[mod1(st_idx, length(markers))]
 
@@ -503,7 +538,6 @@ function plot_hydrodynamic_stratification(
     focus_on_domain!(ax2, lons, lats; domain_lon, domain_lat)
     draw_coastline!(ax1, coastline; lons = lons, lats = lats)
     draw_coastline!(ax2, coastline; lons = lons, lats = lats)
-    draw_coastline!(ax3, coastline; lons = lons, lats = lats)
 
     if !isnothing(output_path)
         mkpath(dirname(output_path))
@@ -575,8 +609,12 @@ function plot_hydrodynamic_diffusion(
     depth_m = hydro.depth_m
     t_hr = round(hydro.time_seconds / 3600.0, digits = 1)
 
-    diff_mat = hydro.diffusion[:, :, k] .* 10000.0 # 10^-4 m^2/s
-    visc_mat = hydro.viscosity[:, :, k] .* 10000.0
+    diff_mat = copy(Float64.(hydro.diffusion[:, :, k] .* 10000.0)) # 10^-4 m^2/s
+    visc_mat = copy(Float64.(hydro.viscosity[:, :, k] .* 10000.0))
+    if !isnothing(hydro.bathymetry) && size(hydro.bathymetry) == size(diff_mat)
+        mask_bathy!(diff_mat, hydro.bathymetry, k; z_val = depth_m)
+        mask_bathy!(visc_mat, hydro.bathymetry, k; z_val = depth_m)
+    end
 
     # Concatenated rather than `\$`-escaped: the previous title printed the interpolation source
     # verbatim, leaving depth_m and t_hr computed but unused.
@@ -638,7 +676,6 @@ function plot_hydrodynamic_diffusion(
     focus_on_domain!(ax2, lons, lats; domain_lon, domain_lat)
     draw_coastline!(ax1, coastline; lons = lons, lats = lats)
     draw_coastline!(ax2, coastline; lons = lons, lats = lats)
-    draw_coastline!(ax3, coastline; lons = lons, lats = lats)
 
     if !isnothing(output_path)
         mkpath(dirname(output_path))
@@ -764,7 +801,9 @@ function plot_hydrodynamic_section(
     nz = length(depths)
 
     # Resolve variable 3D field and colorbar properties
-    field_3d, cmap, var_label = if variable == :salinity || variable == :S
+    field_3d, cmap, var_label = if variable in (:temperature, :T, :temp, :theta)
+        (field_or_nan(hydro, :temperature), :thermal, "Temperature (°C)")
+    elseif variable == :salinity || variable == :S
         (field_or_nan(hydro, :salinity), :viridis, "Practical Salinity (PSU)")
     elseif variable == :density || variable == :rho
         (hydro.density, :dense, "Potential Density (kg m⁻³)")
@@ -783,7 +822,7 @@ function plot_hydrodynamic_section(
     elseif variable == :w
         (hydro.w .* 1000.0, :balance, "Vertical Velocity w (mm s⁻¹)")
     else
-        (hydro.temperature, :thermal, "Temperature T (°C)")
+        error("Unsupported section variable: $(variable)")
     end
 
     fig = Figure(size = (1050, 520), fontsize = 12)
@@ -879,12 +918,50 @@ function _field_colorrange(A::AbstractMatrix; rel_pad::Real = 0.05)
     v = filter(isfinite, vec(A))
     isempty(v) && return (0.0, 1.0)
     lo, hi = minimum(v), maximum(v)
+    if length(v) >= 50
+        q_lo, q_hi = quantile(v, 0.02), quantile(v, 0.98)
+        if q_hi > q_lo && (hi - lo) > 4.0 * (q_hi - q_lo)
+            return (q_lo, q_hi)
+        end
+    end
     if hi - lo > max(abs(lo), abs(hi), 1.0) * 1e-6     # genuine structure
         return (lo, hi)
     end
     c = median(v)
     d = max(abs(c) * rel_pad, eps(c) * 1e3, 1e-12)
     return (c - d, c + d)
+end
+
+function _timeseries_value(frame, i::Int, j::Int, k::Int, variable::Symbol)
+    if variable in (:T, :temperature)
+        return Float64(frame.temperature[i, j, k])
+    elseif variable in (:S, :salinity)
+        return isnothing(frame.salinity) ? NaN : Float64(frame.salinity[i, j, k])
+    elseif variable in (:speed, :velocity)
+        return Float64(frame.speed[i, j, k])
+    elseif variable == :u
+        return Float64(frame.u[i, j, k])
+    elseif variable == :v
+        return Float64(frame.v[i, j, k])
+    elseif variable == :w
+        return Float64(frame.w[i, j, k])
+    elseif variable == :density
+        return Float64(frame.density[i, j, k])
+    elseif variable in (:stratification, :N2)
+        return Float64(frame.stratification[i, j, k])
+    elseif variable == :diffusion
+        return Float64(frame.diffusion[i, j, k])
+    elseif variable == :viscosity
+        return Float64(frame.viscosity[i, j, k])
+    elseif variable == :richardson
+        return Float64(frame.richardson_number[i, j, k])
+    elseif variable == :vorticity
+        vort = frame.vorticity
+        return ndims(vort) == 3 ? Float64(vort[i, j, k]) : Float64(vort[i, j])
+    elseif variable == :elevation
+        return isnothing(frame.elevation) ? NaN : Float64(frame.elevation[i, j])
+    end
+    error("Unsupported timeseries variable: $(variable)")
 end
 
 """
@@ -948,14 +1025,13 @@ function plot_hydrodynamic_timeseries(
     max_frames = 200
     snap_idx = n_snap <= max_frames ? collect(1:n_snap) :
                unique(round.(Int, range(1, n_snap, length = max_frames)))
-    length(snap_idx) < 2 && (snap_idx = [1, max(1, n_snap)])
 
     series = [Float64[] for _ in depths]
     frame_hours = Float64[]
     for (si, k) in enumerate(snap_idx)
         frame = si == 1 ? hydro :
                 extract_hydrodynamic_dataset(hydrodynamics; time_index = k)
-        push!(frame_hours, first(frame.times) / 3600.0)
+        push!(frame_hours, frame.time_seconds / 3600.0)
         for (d_idx, d_val) in enumerate(depths)
             kd = resolve_depth_index(frame.depths, d_val, nothing)
             push!(series[d_idx], _timeseries_value(frame, i_st, j_st, kd, variable))
@@ -992,7 +1068,7 @@ end
         colormap::Union{Nothing, Symbol} = nothing
     ) -> Figure
 
-Flexible unified renderer for 2D spatial distribution of any hydrodynamic variable:
+Render a 2D horizontal slice of a hydrodynamic field:
 - `:temperature` / `:T`: Temperature (°C).
 - `:salinity` / `:S`: Practical Salinity (PSU).
 - `:density` / `:rho`: Potential Density (\$kg m^{-3}\$).
@@ -1031,7 +1107,8 @@ function plot_hydrodynamic_field(
     output_path::Union{Nothing, AbstractString} = nothing,
     colormap::Union{Nothing, Symbol} = nothing,
     domain_lon::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
-    domain_lat::Union{Nothing, Tuple{<:Real, <:Real}} = nothing
+    domain_lat::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
+    coastline::Any = nothing
 )
     hydro = extract_hydrodynamic_dataset(
         hydrodynamics;
@@ -1046,7 +1123,9 @@ function plot_hydrodynamic_field(
     depth_m = hydro.depth_m
     t_hr = round(hydro.time_seconds / 3600.0, digits = 1)
 
-    mat_2d, default_cmap, unit_label = if variable == :salinity || variable == :S
+    mat_2d, default_cmap, unit_label = if variable in (:temperature, :T, :temp, :theta)
+        (field_or_nan(hydro, :temperature)[:, :, k], :thermal, "Temperature (°C)")
+    elseif variable == :salinity || variable == :S
         (field_or_nan(hydro, :salinity)[:, :, k], :viridis, "Practical Salinity (PSU)")
     elseif variable == :density || variable == :rho
         (hydro.density[:, :, k], :dense, "Potential Density (kg m⁻³)")
@@ -1065,9 +1144,16 @@ function plot_hydrodynamic_field(
     elseif variable == :vorticity
         (hydro.vorticity .* 100000.0, :balance, "Vorticity ζ (10⁻⁵ s⁻¹)")
     elseif variable == :elevation
-        (hydro.elevation .* 100.0, :balance, "Sea Surface Height η (cm)")
+        elev_mat = isnothing(hydro.elevation) ?
+            fill(NaN, length(hydro.lons), length(hydro.lats)) : hydro.elevation .* 100.0
+        (elev_mat, :balance, "Sea Surface Height η (cm)")
     else
-        (hydro.temperature[:, :, k], :thermal, "Temperature T (°C)")
+        error("Unsupported field variable: $(variable)")
+    end
+
+    if !isnothing(hydro.bathymetry) && size(hydro.bathymetry) == size(mat_2d)
+        mat_2d = copy(Float64.(mat_2d))
+        mask_bathy!(mat_2d, hydro.bathymetry, k; z_val = depth_m)
     end
 
     active_cmap = something(colormap, default_cmap)
@@ -1076,9 +1162,15 @@ function plot_hydrodynamic_field(
         "Hydrodynamic $(variable) [Depth: $(depth_m) m | t = $(t_hr) h]" : title
 
     ax = Axis(fig[1, 1], title = fig_title, xlabel = "Longitude (°E)", ylabel = "Latitude (°N)")
-    hm = heatmap!(ax, lons, lats, mat_2d, colormap = active_cmap)
+    hm = heatmap!(
+        ax, lons, lats, mat_2d;
+        colormap = active_cmap,
+        colorrange = _field_colorrange(mat_2d),
+        nan_color = :transparent
+    )
     Colorbar(fig[1, 2], hm, label = unit_label)
     focus_on_domain!(ax, lons, lats; domain_lon, domain_lat)
+    draw_coastline!(ax, coastline; lons = lons, lats = lats)
 
         if !isnothing(output_path)
         mkpath(dirname(output_path))

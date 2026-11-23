@@ -91,7 +91,8 @@ function configuration_to_options(config_dict::AbstractDict;
     # Tidal body forcing. `constituents` is an empty list in a config that disables tides, so
     # an empty read is not an error; it simply means no constituents were requested.
     tides_src = String(get_val("tides", "tides_source", "tpxo9"))
-    raw_cons = get_val("tides", "constituents", Any[:M2, :S2])
+    raw_cons = get_val("tides", "tidal_constituents",
+                       get_val("tides", "constituents", Any[:M2, :S2]))
     # Normalised to upper case because `get_tidal_frequency` dispatches on `:M2`/`:S2`
     # case-sensitively, while the atlas file lookup is case-insensitive. Normalising here
     # means a TOML writing "m2" and one writing "M2" behave identically.
@@ -189,7 +190,15 @@ function configuration_to_options(config_dict::AbstractDict;
     anim_var     = Symbol(lowercase(String(get_val("visualization", "anim_variable", "dashboard"))))
     anim_fps     = Int(get_val("visualization", "anim_fps", 10))
     anim_fmt     = String(get_val("visualization", "anim_format", "mp4"))
-    anim_depth   = Float64(get_val("visualization", "anim_depth", -2.5))
+    raw_anim_depth = get_val("visualization", "anim_depth", -2.5)
+    anim_depth   = if raw_anim_depth isa Symbol
+        raw_anim_depth
+    elseif raw_anim_depth isa AbstractString
+        s_depth = Symbol(lowercase(strip(raw_anim_depth)))
+        s_depth in (:bottom, :surface) ? s_depth : parse(Float64, strip(raw_anim_depth))
+    else
+        Float64(raw_anim_depth)
+    end
     anim_overlay = Bool(get_val("visualization", "anim_overlay_particles", false))
      anim_out_path = String(get_val("visualization", "anim_output_path", ""))
 
@@ -207,21 +216,10 @@ function configuration_to_options(config_dict::AbstractDict;
      _lakehouse_output = Tethys.lakehouse_dir("TethysFlow", _config_stem)
      output_path = isempty(_storage_output) ? _lakehouse_output : _storage_output
      
-     enable_checkpoint = Bool(get_val("storage", "enable_checkpoint", true))
-     checkpoint_prefix = String(get_val("storage", "checkpoint_prefix", "checkpoint_TethysFlow"))
-     checkpoint_schedule_seconds = Float64(get_val("storage", "checkpoint_schedule_seconds", 21600.0))
-     checkpoint_dir = String(get_val("storage", "checkpoint_dir", "outputs/checkpoints"))
-     checkpoint_cleanup = Bool(get_val("storage", "checkpoint_cleanup", true))
-     
-     # `storage.output_path` is this run's output DIRECTORY -- under the lakehouse -- and
-     # everything a run writes lives beneath it: the Tethys store, this run's `inputs/`
-     # ingested-data cache, its provenance and its resolved config. It is deliberately NOT
-     # shared between runs: one shared `inputs/` let a run with a changed domain silently
-     # reuse another domain's bathymetry, the quiet mismatch `resolved_config.toml` and
-     # `data_provenance.json` exist to expose. The cost is disk -- a dataset is fetched once
-     # per configuration rather than once per machine -- and that is the intended trade, because it
-     # makes each configuration a self-contained, shareable directory under
-     # `lakehouse/TethysFlow/<name>/`.
+     # `storage.output_path` is this run's output directory under the lakehouse, containing the
+     # Zarr store, per-run `inputs/` cache, provenance, and resolved config. Each configuration
+     # maintains its own `inputs/` directory so runs with different domains do not reuse
+     # incompatible bathymetry or forcing caches.
      #
      # The path is resolved against THIS PACKAGE'S ROOT, not the current working directory:
      # a run started from anywhere then lands in the same place. The resolver also accepts
@@ -320,8 +318,9 @@ function configuration_to_options(config_dict::AbstractDict;
             "$src). Supply the file, or remove the key to derive the grid from the depth " *
             "range and nz instead."
         )
+        mkpath(input_dir)
         dst = joinpath(input_dir, basename(v_file))
-        isfile(dst) || cp(src, dst, force = true)
+        normpath(abspath(src)) != normpath(abspath(dst)) && cp(src, dst, force = true)
         v_file = dst
     end
     # Atmospheric forcing source provider. Check `[atmosphere] source`, with fallback to
@@ -368,17 +367,25 @@ function configuration_to_options(config_dict::AbstractDict;
     # said 50 km in one place and 0.45° (about 50 km) in the other, while the default
     # config's two disagreed, 20 km against 0.25°, which is about 28 km. One number
     # now: the margin, in kilometres, and the band in degrees is derived from it.
-    _sponge_default_deg = Float64(get_val("boundaries", "sponge_layer_width", 0.35))
+    _sponge_explicit = haskey(config_dict, "boundaries") &&
+                       haskey(config_dict["boundaries"], "sponge_layer_width")
     _margin_stated = haskey(config_dict, "domain") && haskey(config_dict["domain"], "buffer_km")
-    sponge_width_val = if _margin_stated
-        # The band is measured north-south as well as east-west, and the latitude
-        # conversion is the one that matches a margin stated in kilometres.
-        _dlon, _dlat = buffer_distance_to_degrees(buffer_km, 0.5 * (lat_min + lat_max))
-        _dlat
+    sponge_width_val = if _sponge_explicit
+        Float64(config_dict["boundaries"]["sponge_layer_width"])
+    elseif _margin_stated
+        if lowercase(proj_val) != "geographic"
+            buffer_km * 1000.0
+        else
+            # The band is measured north-south as well as east-west, and the latitude
+            # conversion is the one that matches a margin stated in kilometres.
+            _dlon, _dlat = buffer_distance_to_degrees(buffer_km, 0.5 * (lat_min + lat_max))
+            _dlat
+        end
     else
-        _sponge_default_deg
+        lowercase(proj_val) != "geographic" ? 35_000.0 : 0.35
     end
-    sponge_tau_val   = Float64(get_val("boundaries", "sponge_timescale_seconds", 3600.0))
+    sponge_tau_val   = Float64(get_val("boundaries", "sponge_timescale_seconds",
+                               get_val("boundaries", "sponge_timescale", 3600.0)))
     u_inflow_val     = Float64(get_val("boundaries", "u_inflow", -0.15))
     v_inflow_val     = Float64(get_val("boundaries", "v_inflow", 0.05))
     act_b_raw        = get_val("boundaries", "active_boundaries", ["east"])
@@ -393,7 +400,7 @@ function configuration_to_options(config_dict::AbstractDict;
     end
 
     # Maximum allowable time step ceiling
-    max_dt_val = Float64(get_val("hydrodynamics", "max_dt_seconds", sim_dt))
+    max_dt_val = Float64(get_val("hydrodynamics", "max_dt_seconds", 300.0))
 
     # Voronoi tessellation parameters
     enable_voronoi = Bool(get_val("tessellation", "enable_voronoi", false))
@@ -417,7 +424,9 @@ function configuration_to_options(config_dict::AbstractDict;
     voronoi_slope_fac    = Float64(get_val("tessellation", "slope_factor", 15.0))
 
     # Construct HydrodynamicOptions with overrides applied
+    cfg_src = isempty(strip(config_name)) ? find_default_config_path() : String(config_name)
     return HydrodynamicOptions(;
+        config_file = cfg_src,
         domain_lon = (lon_min, lon_max),
         domain_lat = (lat_min, lat_max),
         domain_z = (z_min, z_max),
@@ -528,10 +537,12 @@ function configuration_to_options(config_dict::AbstractDict;
         boundary_method = boundary_method,
         sponge_layer_width = sponge_width_val,
         sponge_timescale = sponge_tau_val,
-        tidal_relaxation_timescale = Float64(get_val("tides", "tidal_relaxation_timescale_seconds", 3600.0)),
+        tidal_relaxation_timescale = Float64(get_val("tides", "tidal_relaxation_timescale",
+            get_val("tides", "tidal_relaxation_timescale_seconds", 3600.0))),
         u_inflow = u_inflow_val,
         v_inflow = v_inflow_val,
-        cd_drag = Float64(get_val("hydrodynamics", "cd_drag", 2.5e-3)),
+        cd_drag = Float64(get_val("hydrodynamics", "cd_drag",
+            get_val("bottom_boundary_layer", "cd_drag", 2.5e-3))),
         horizontal_viscosity = Float64(get_val("hydrodynamics", "horizontal_viscosity", 100.0)),
         horizontal_diffusivity = Float64(get_val("hydrodynamics", "horizontal_diffusivity", 100.0)),
         bathy_smoothing_passes = Int(get_val("bathymetry", "smoothing_passes", 4)),
@@ -551,6 +562,19 @@ function configuration_to_options(config_dict::AbstractDict;
         lat_center = lat_center_val,
         extent_x_km = extent_x_val,
         extent_y_km = extent_y_val,
+        coriolis_latitude = Float64(get_val("hydrodynamics", "coriolis_latitude", 44.5)),
+        target_wave_cfl = Float64(get_val("hydrodynamics", "target_wave_cfl", 0.20)),
+        obs_bottom_temperature_file = String(get_val("observations", "bottom_temperature_file", "")),
+        obs_profile_file = String(get_val("observations", "profile_file", "")),
+        obs_assimilation_method = Symbol(lowercase(strip(String(
+            get_val("observations", "assimilation_method", "none"))))),
+        obs_nudging_tau = Float64(get_val("observations", "nudging_tau_seconds", 3600.0)),
+        obs_qc_vmin = Float64(get_val("observations", "qc_vmin", -5.0)),
+        obs_qc_vmax = Float64(get_val("observations", "qc_vmax", 40.0)),
+        obs_B = Float64(get_val("observations", "B", 1.0)),
+        obs_R = Float64(get_val("observations", "R", 1.0)),
+        turbulence_closure = Symbol(lowercase(strip(String(
+            get_val("hydrodynamics", "turbulence_closure", "smagorinsky"))))),
         overrides...
     )
 end
@@ -561,7 +585,7 @@ end
 Extract a complete configuration dictionary from a `HydrodynamicOptions` instance.
 """
 function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
-    return Dict{String, Any}(
+    cfg = Dict{String, Any}(
         "domain" => Dict{String, Any}(
             "lon_min" => opts.domain_lon[1],
             "lon_max" => opts.domain_lon[2],
@@ -570,11 +594,11 @@ function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
             "z_min" => opts.domain_z[1],
             "z_max" => opts.domain_z[2],
             "buffer_km" => opts.buffer_km,
-            "projection" => opts.projection,
+            "crs" => opts.projection,
             "projection_zone" => opts.projection_zone,
             "projection_lat1" => opts.projection_lat1,
             "projection_lat2" => opts.projection_lat2,
-            "rotation" => opts.rotation_deg,
+            "rotation_deg" => opts.rotation_deg,
             "lon_center" => opts.lon_center,
             "lat_center" => opts.lat_center,
             "extent_along_shelf_km" => opts.extent_x_km,
@@ -591,7 +615,9 @@ function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
             "depths" => opts.vertical_depths
         ),
         "atmosphere" => Dict{String, Any}(
-            "source" => string(opts.atmospheric_source)
+            "source" => string(opts.atmospheric_source),
+            "bulk_heat_flux" => opts.bulk_heat_flux,
+            "sst_damping_coefficient" => opts.sst_damping_coefficient
         ),
         "boundaries" => Dict{String, Any}(
             "ocean_boundary_source" => string(opts.ocean_boundary_source),
@@ -599,6 +625,11 @@ function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
             "method" => string(opts.boundary_method),
             "sponge_layer_width" => opts.sponge_layer_width,
             "sponge_timescale_seconds" => opts.sponge_timescale,
+            "active_boundaries" => String.(collect(opts.active_boundaries)),
+            "embedding_lon_min" => opts.embedding_lon[1],
+            "embedding_lon_max" => opts.embedding_lon[2],
+            "embedding_lat_min" => opts.embedding_lat[1],
+            "embedding_lat_max" => opts.embedding_lat[2],
             "u_inflow" => opts.u_inflow,
             "v_inflow" => opts.v_inflow
         ),
@@ -619,6 +650,8 @@ function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
         "tides" => Dict{String, Any}(
             "enable_tides" => opts.enable_tides,
             "tides_source" => opts.tides_source,
+            "tidal_placement" => string(opts.tidal_placement),
+            "tidal_relaxation_timescale" => opts.tidal_relaxation_timescale,
             "tidal_constituents" => String.(opts.tidal_constituents),
             "tidal_u_amp" => opts.tidal_u_amp,
             "tidal_v_amp" => opts.tidal_v_amp,
@@ -630,9 +663,13 @@ function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
             "sim_dt_seconds" => opts.sim_dt,
             "adaptive_cfl" => opts.adaptive_cfl,
             "target_cfl" => opts.target_cfl,
+            "target_wave_cfl" => opts.target_wave_cfl,
             "max_dt_seconds" => opts.max_dt,
             "min_dt_seconds" => opts.min_dt_seconds,
+            "coriolis_latitude" => opts.coriolis_latitude,
+            "divergence_velocity_limit" => opts.divergence_velocity_limit,
             "surface_heat_flux" => opts.surface_heat_flux,
+            "sst_target" => opts.sst_target,
             "cd_drag" => opts.cd_drag,
             "horizontal_viscosity" => opts.horizontal_viscosity,
             "horizontal_diffusivity" => opts.horizontal_diffusivity,
@@ -643,36 +680,22 @@ function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
             "hydro_only" => opts.hydro_only,
             "track_only" => opts.track_only,
             "reuse_hydro" => opts.reuse_hydro,
+            "turbulence_closure" => string(opts.turbulence_closure),
             # `spinup_hours` is read from the configuration and must survive the
             # round-trip: a run writes this dictionary to `resolved_config.toml`, and a
             # resume that reads it back would otherwise silently revert to the default.
-            "spinup_hours" => opts.spinup_hours
+            "spinup_hours" => opts.spinup_hours,
+            "auto_restart" => opts.auto_restart
         ),
-        "biology" => Dict{String, Any}(
-            "n_particles" => opts.n_particles,
-            "track_duration_days" => opts.track_duration / 86400.0,
-            "track_dt_seconds" => opts.track_dt,
-            "min_seabed_depth" => opts.min_seabed_depth,
-            "buffer_km" => opts.buffer_km,
-            "diffusivity_h" => opts.diffusivity_h,
-            "diffusivity_v" => opts.diffusivity_v,
-            "release_depth_mode" => string(opts.release_depth_mode),
-            "bottom_release_offset" => [opts.bottom_release_offset[1], opts.bottom_release_offset[2]],
-            "enable_initial_ascent" => opts.enable_initial_ascent,
-            "ascent_speed" => opts.ascent_speed,
-            "ascent_target_depth" => opts.ascent_target_depth,
-            "settlement_stochastic" => opts.settlement_stochastic,
-            "cv_molt" => opts.cv_molt,
-            "cv_mortality" => opts.cv_mortality,
-            "cv_settlement" => opts.cv_settlement
-        ),
-        "dvm" => Dict{String, Any}(
-            "enable_dvm" => opts.enable_dvm
-        ),
-        "molting_and_settlement" => Dict{String, Any}(
-            "enable_molting" => opts.enable_molting,
-            "cv_molt" => opts.cv_molt,
-            "cv_mortality" => opts.cv_mortality
+        "observations" => Dict{String, Any}(
+            "bottom_temperature_file" => opts.obs_bottom_temperature_file,
+            "profile_file" => opts.obs_profile_file,
+            "assimilation_method" => string(opts.obs_assimilation_method),
+            "nudging_tau_seconds" => opts.obs_nudging_tau,
+            "qc_vmin" => opts.obs_qc_vmin,
+            "qc_vmax" => opts.obs_qc_vmax,
+            "B" => opts.obs_B,
+            "R" => opts.obs_R
         ),
         "storage" => Dict{String, Any}(
             "output_dir" => opts.output_dir,
@@ -688,7 +711,46 @@ function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
             "max_save_depth" => opts.max_save_depth,
             "compression_codec" => opts.compression_codec,
             "compression_level" => opts.compression_level,
-            "compression_shuffle" => opts.compression_shuffle
+            "compression_shuffle" => opts.compression_shuffle,
+            "overwrite" => opts.overwrite
+        ),
+        "visualization" => Dict{String, Any}(
+            "interactive_map" => opts.interactive_map,
+            "animate_hydro" => opts.animate_hydro,
+            "anim_variable" => string(opts.anim_variable),
+            "anim_fps" => opts.anim_fps,
+            "anim_format" => opts.anim_format,
+            "anim_depth" => opts.anim_depth isa Symbol ? string(opts.anim_depth) : opts.anim_depth,
+            "anim_overlay_particles" => opts.anim_overlay_particles,
+            "anim_output_path" => opts.anim_output_path
+        ),
+        "runtype" => Dict{String, Any}(
+            "use_gpu" => opts.use_gpu,
+            "fallback_to_cpu" => opts.fallback_to_cpu,
+            "seed" => opts.seed
+        ),
+        "biology" => Dict{String, Any}(
+            "n_particles" => opts.n_particles,
+            "track_duration_days" => opts.track_duration / 86400.0,
+            "track_dt_seconds" => opts.track_dt,
+            "min_seabed_depth" => opts.min_seabed_depth,
+            "diffusivity_h" => opts.diffusivity_h,
+            "diffusivity_v" => opts.diffusivity_v,
+            "release_depth_mode" => string(opts.release_depth_mode),
+            "bottom_release_offset" => collect(Float64, opts.bottom_release_offset),
+            "enable_initial_ascent" => opts.enable_initial_ascent,
+            "ascent_speed" => opts.ascent_speed,
+            "ascent_target_depth" => opts.ascent_target_depth,
+            "settlement_stochastic" => opts.settlement_stochastic,
+            "cv_molt" => opts.cv_molt,
+            "cv_mortality" => opts.cv_mortality,
+            "cv_settlement" => opts.cv_settlement
+        ),
+        "dvm" => Dict{String, Any}(
+            "enable_dvm" => opts.enable_dvm
+        ),
+        "molting_and_settlement" => Dict{String, Any}(
+            "enable_molting" => opts.enable_molting
         ),
         "tessellation" => Dict{String, Any}(
             "enable_voronoi" => opts.enable_voronoi,
@@ -707,23 +769,9 @@ function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
             "deep_depth_max" => opts.voronoi_deep_depth_max,
             "slope_weighting" => opts.voronoi_slope_weighting,
             "slope_factor" => opts.voronoi_slope_factor
-        ),
-        "visualization" => Dict{String, Any}(
-            "interactive_map" => opts.interactive_map,
-            "animate_hydro" => opts.animate_hydro,
-            "anim_variable" => string(opts.anim_variable),
-            "anim_fps" => opts.anim_fps,
-            "anim_format" => opts.anim_format,
-            "anim_depth" => opts.anim_depth,
-            "anim_overlay_particles" => opts.anim_overlay_particles,
-            "anim_output_path" => opts.anim_output_path
-        ),
-        "runtype" => Dict{String, Any}(
-            "use_gpu" => opts.use_gpu,
-            "fallback_to_cpu" => opts.fallback_to_cpu,
-            "seed" => opts.seed
         )
     )
+    return cfg
 end
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -757,7 +805,7 @@ function to_hydrodynamic_config(opts::HydrodynamicOptions; kwargs...)::Hydrodyna
         :mask_bay_of_fundy        => opts.mask_bay_of_fundy,
         :atmospheric_source       => opts.atmospheric_source,
         :drag_formulation         => :garratt_1977,
-        :bulk_heat_flux           => true,
+        :bulk_heat_flux           => opts.bulk_heat_flux,
         :climatology              => false,
         :ocean_boundary_source    => opts.ocean_boundary_source,
         :hydrography_source       => opts.hydrography_source,
@@ -765,6 +813,7 @@ function to_hydrodynamic_config(opts::HydrodynamicOptions; kwargs...)::Hydrodyna
         :obc_type                 => opts.obc_type,
         :sponge_layer_width       => opts.sponge_layer_width,
         :sponge_timescale         => opts.sponge_timescale,
+        :tidal_relaxation_timescale => opts.tidal_relaxation_timescale,
         :enable_tides             => opts.enable_tides,
         :tides_source             => Symbol(opts.tides_source),
         :tidal_constituents       => opts.tidal_constituents,
@@ -777,14 +826,11 @@ function to_hydrodynamic_config(opts::HydrodynamicOptions; kwargs...)::Hydrodyna
         :sim_dt_seconds           => opts.sim_dt,
         :adaptive_cfl             => opts.adaptive_cfl,
         :target_cfl               => opts.target_cfl,
-        :target_wave_cfl          => 0.20,
+        :target_wave_cfl          => opts.target_wave_cfl,
          :max_dt_seconds           => opts.max_dt,
-         # Was hardcoded to 2.0, so the second options struct (built from this dict at the call
-         # site below) always carried 2.0 regardless of what the TOML asked for. Use the value
-         # that was actually parsed.
          :min_dt_seconds           => opts.min_dt_seconds,
-         :coriolis_latitude        => 44.5,
-         :divergence_limit         => 20.0,
+         :coriolis_latitude        => opts.coriolis_latitude,
+         :divergence_limit         => opts.divergence_velocity_limit,
          :output_path              => opts.output_path,
          :output_schedule_seconds  => opts.output_schedule_seconds,
          :progress_schedule_seconds => opts.progress_schedule_seconds,
@@ -807,7 +853,19 @@ function to_hydrodynamic_config(opts::HydrodynamicOptions; kwargs...)::Hydrodyna
          :lon_center               => opts.lon_center,
          :lat_center               => opts.lat_center,
          :extent_x_km              => opts.extent_x_km,
-         :extent_y_km              => opts.extent_y_km
+         :extent_y_km              => opts.extent_y_km,
+         :turbulence_closure       => opts.turbulence_closure,
+         :horizontal_viscosity     => opts.horizontal_viscosity,
+         :horizontal_diffusivity   => opts.horizontal_diffusivity,
+         :bathy_smoothing_passes   => opts.bathy_smoothing_passes,
+         :surface_heat_flux        => opts.surface_heat_flux,
+         :sst_damping_coefficient  => opts.sst_damping_coefficient,
+         :sst_target               => opts.sst_target,
+         :boundary_method          => opts.boundary_method,
+         :active_boundaries        => opts.active_boundaries,
+         :s2_u_amp                 => opts.s2_u_amp,
+         :s2_v_amp                 => opts.s2_v_amp,
+         :tidal_placement          => opts.tidal_placement
     )
     for (k, v) in kwargs
         d[k] = v
@@ -832,6 +890,7 @@ function to_hydrodynamic_config(opts::HydrodynamicOptions; kwargs...)::Hydrodyna
         Bool(d[:climatology]),
         Symbol(d[:ocean_boundary_source]), Symbol(d[:obc_type]),
         Float64(d[:sponge_layer_width]), Float64(d[:sponge_timescale]),
+        Float64(d[:tidal_relaxation_timescale]),
         Bool(d[:enable_tides]), Symbol(d[:tides_source]),
         Vector{Symbol}(d[:tidal_constituents]), Float64(d[:tidal_u_amp]),
         Float64(d[:tidal_v_amp]), Float64(d[:cd_drag]),
@@ -847,7 +906,7 @@ function to_hydrodynamic_config(opts::HydrodynamicOptions; kwargs...)::Hydrodyna
         Int(d[:compression_level]),
         Int(d[:compression_shuffle]),
         Bool(d[:enable_checkpoint]), String(d[:checkpoint_prefix]),
-        String(d[:checkpoint_schedule]), String(d[:checkpoint_dir]),
+        Float64(d[:checkpoint_schedule]), String(d[:checkpoint_dir]),
         Bool(d[:checkpoint_cleanup]), Bool(d[:auto_restart]),
         Bool(d[:use_gpu]), Bool(d[:fallback_to_cpu]),
         String(d[:projection]),
@@ -858,7 +917,19 @@ function to_hydrodynamic_config(opts::HydrodynamicOptions; kwargs...)::Hydrodyna
         Float64(d[:lon_center]),
         Float64(d[:lat_center]),
         Float64(d[:extent_x_km]),
-        Float64(d[:extent_y_km])
+        Float64(d[:extent_y_km]),
+        Symbol(d[:turbulence_closure]),
+        Float64(d[:horizontal_viscosity]),
+        Float64(d[:horizontal_diffusivity]),
+        Int(d[:bathy_smoothing_passes]),
+        Float64(d[:surface_heat_flux]),
+        Float64(d[:sst_damping_coefficient]),
+        Float64(d[:sst_target]),
+        Symbol(d[:boundary_method]),
+        collect(Symbol, d[:active_boundaries]),
+        Float64(d[:s2_u_amp]),
+        Float64(d[:s2_v_amp]),
+        Symbol(d[:tidal_placement])
     )
 end
 

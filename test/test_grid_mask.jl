@@ -100,4 +100,28 @@ const OCEAN_TMP_ENV = joinpath(@__DIR__, "outputs", "_test_geoceanmodel_env")
         ax, [0.0, 1.0], [0.0, 1.0];
         domain_lon = (-0.25, 1.25), domain_lat = (-0.5, 1.5))
     @test ax.limits[] !== nothing
+
+    # _fit_bathymetry_to_grid treats NaN land cells as 0.0 m while rejecting Inf / all-NaN
+    local g_bathy = TethysFlow.Oceananigans.LatitudeLongitudeGrid(
+        TethysFlow.Oceananigans.CPU();
+        size = (3, 3, 2),
+        longitude = (-63.5, -62.5),
+        latitude = (44.0, 45.0),
+        z = (-100.0, 0.0)
+    )
+    local elev_with_nan = [NaN -40.0 -80.0; -20.0 -60.0 -100.0; -30.0 -70.0 -120.0]
+    local fitted = TethysFlow._fit_bathymetry_to_grid(
+        g_bathy, elev_with_nan, [-63.5, -63.0, -62.5], [44.0, 44.5, 45.0]
+    )
+    @test all(isfinite, fitted)
+    local raw_land = [0.0 -50.0 -80.0; 0.0 -60.0 -100.0; 0.0 -70.0 -120.0]
+    local sm_land = Tethys.smooth_bathymetry(raw_land; passes = 10, h_min = 10.0)
+    @test all(sm_land[:, 1] .== 0.0)
+    @test all(sm_land[:, 2:3] .<= -10.0)
+    @test_throws ErrorException TethysFlow._fit_bathymetry_to_grid(
+        g_bathy, fill(Inf, 3, 3), [-63.5, -63.0, -62.5], [44.0, 44.5, 45.0]
+    )
+    @test_throws ErrorException TethysFlow._fit_bathymetry_to_grid(
+        g_bathy, fill(NaN, 3, 3), [-63.5, -63.0, -62.5], [44.0, 44.5, 45.0]
+    )
 end

@@ -135,10 +135,10 @@ const OCEAN_TMP = joinpath(@__DIR__, "outputs", "_test_geoceanmodel")
     @test comp.cname == "zstd"
     @test comp.clevel == 7
     @test comp.shuffle == 1
-    local fallback_comp = TethysFlow.build_zarr_compressor(codec = "unsupported_codec", level = 12, shuffle = 5)
+    local fallback_comp = TethysFlow.build_zarr_compressor(codec = "unsupported_codec")
     @test fallback_comp.cname == "zstd"
-    @test fallback_comp.clevel == 9
-    @test fallback_comp.shuffle == 2
+    @test_throws ArgumentError TethysFlow.build_zarr_compressor(level = 12)
+    @test_throws ArgumentError TethysFlow.build_zarr_compressor(shuffle = 5)
 
     # Verification of Zstd compression metadata on created store
     local comp_store_dir = joinpath(OCEAN_TMP, "test_zstd_store")
@@ -212,4 +212,138 @@ const OCEAN_TMP = joinpath(@__DIR__, "outputs", "_test_geoceanmodel")
     @test ds_rep.attrs["grid_type"] == "geographic_reprojected"
     @test ds_rep.attrs["reprojected_to"] == "EPSG:4326"
     rm(rep_store_dir; recursive = true, force = true)
+
+    # Multi-step chunk resume with checkpoint rollback and compressor update
+    local resume_dir = joinpath(OCEAN_TMP, "test_chunk_resume")
+    mkpath(resume_dir)
+    local m_res1 = Oceananigans.HydrostaticFreeSurfaceModel(
+        Oceananigans.RectilinearGrid(size = (4, 4, 2), extent = (4, 4, 2));
+        tracers = (:T,)
+    )
+    set!(m_res1, T = 10.0)
+    local sim_res1 = Oceananigans.Simulation(m_res1; Δt = 1800.0, stop_time = 5400.0)
+    TethysFlow.attach_output_callback!(
+        sim_res1,
+        resume_dir;
+        fields = ("T",),
+        schedule = Oceananigans.TimeInterval(1800.0),
+        resume = false,
+        compressor = TethysFlow.build_zarr_compressor(codec = "zstd", level = 7, shuffle = 1)
+    )
+    Oceananigans.run!(sim_res1)
+    TethysFlow.flush_output_callback!(sim_res1)
+    local resume_store = TethysFlow.output_zarr_path(resume_dir)
+    @test TethysFlow.store_interval_count(resume_store) == 4
+
+    # Simulate resume from an earlier checkpoint at t = 3600.0 s (slice 3 of 4 already written)
+    # extending to stop_time = 7200.0 s with updated LZ4 compressor
+    local m_res2 = Oceananigans.HydrostaticFreeSurfaceModel(
+        Oceananigans.RectilinearGrid(size = (4, 4, 2), extent = (4, 4, 2));
+        tracers = (:T,)
+    )
+    set!(m_res2, T = 15.0)
+    m_res2.clock.time = 3600.0
+    m_res2.clock.iteration = 2
+    local sim_res2 = Oceananigans.Simulation(m_res2; Δt = 1800.0, stop_time = 7200.0)
+    TethysFlow.attach_output_callback!(
+        sim_res2,
+        resume_dir;
+        fields = ("T",),
+        schedule = Oceananigans.TimeInterval(1800.0),
+        resume = true,
+        compressor = TethysFlow.build_zarr_compressor(codec = "lz4", level = 1, shuffle = 1)
+    )
+    Oceananigans.run!(sim_res2)
+    TethysFlow.flush_output_callback!(sim_res2)
+    @test TethysFlow.store_interval_count(resume_store) == 5
+    local ds_res = Tethys.load_dataset(resume_store; backend = :zarr)
+    @test collect(Float64, ds_res.coords[:time].data[:]) == [0.0, 1800.0, 3600.0, 5400.0, 7200.0]
+    @test ds_res.variables["T"].data[1, 1, 1, 1] ≈ 10.0f0
+    @test ds_res.variables["T"].data[1, 1, 1, 3] ≈ 10.0f0
+    @test ds_res.variables["T"].data[1, 1, 1, 4] ≈ 15.0f0
+    @test ds_res.variables["T"].data[1, 1, 1, 5] ≈ 15.0f0
+    local zarr_res_meta = read(joinpath(resume_store, "T", ".zarray"), String)
+    @test occursin("\"cname\":\"lz4\"", zarr_res_meta)
+    @test occursin("\"clevel\":1", zarr_res_meta)
+    rm(resume_dir; recursive = true, force = true)
+
+    @testset "ImmersedBoundaryGrid seabed masking on write" begin
+        local ib_dir = mktempdir()
+        local base_g = Oceananigans.RectilinearGrid(
+            Oceananigans.CPU();
+            size = (4, 4, 2),
+            x = (-1000.0, 1000.0),
+            y = (-1000.0, 1000.0),
+            z = (-20.0, 0.0)
+        )
+        local bh = fill(-10.0, 4, 4)
+        bh[1, 1] = 1.0 # dry land column
+        local ibg = Oceananigans.ImmersedBoundaryGrid(
+            base_g, Oceananigans.GridFittedBottom(bh)
+        )
+        local m_ib = Oceananigans.HydrostaticFreeSurfaceModel(ibg; tracers = (:T,))
+        Oceananigans.set!(m_ib, T = 8.0)
+        local sim_ib = Oceananigans.Simulation(m_ib; Δt = 60.0, stop_time = 60.0)
+        TethysFlow.attach_output_callback!(
+            sim_ib, ib_dir;
+            fields = ("T",),
+            schedule = Oceananigans.TimeInterval(60.0)
+        )
+        Oceananigans.run!(sim_ib)
+        TethysFlow.flush_output_callback!(sim_ib)
+        local ds_ib = Tethys.load_dataset(
+            TethysFlow.output_zarr_path(ib_dir); backend = :zarr
+        )
+        local t_arr = ds_ib.variables["T"].data
+        # Dry land column (1, 1) masked at all levels; deep cell (k=1, z=-15 < -10) masked.
+        @test isnan(t_arr[1, 1, 1, 1]) && isnan(t_arr[1, 1, 2, 1])
+        @test isnan(t_arr[2, 2, 1, 1])
+        @test isfinite(t_arr[2, 2, 2, 1])
+        rm(ib_dir; recursive = true, force = true)
+    end
+
+    @testset "ImmersedBoundaryGrid reprojected Zarr output" begin
+        local rep_dir = mktempdir()
+        local base_g = Oceananigans.RectilinearGrid(
+            Oceananigans.CPU();
+            size = (4, 4, 2),
+            x = (-60_000.0, 60_000.0),
+            y = (-60_000.0, 60_000.0),
+            z = (-20.0, 0.0)
+        )
+        local bh = fill(-10.0, 4, 4)
+        bh[1, 1] = 2.0
+        local ibg = Oceananigans.ImmersedBoundaryGrid(
+            base_g, Oceananigans.GridFittedBottom(bh)
+        )
+        local m_rep = Oceananigans.HydrostaticFreeSurfaceModel(ibg; tracers = (:T,))
+        Oceananigans.set!(m_rep, T = 9.0)
+        local sim_rep = Oceananigans.Simulation(m_rep; Δt = 60.0, stop_time = 60.0)
+        TethysFlow.attach_output_callback!(
+            sim_rep, rep_dir;
+            fields = ("T",),
+            schedule = Oceananigans.TimeInterval(60.0),
+            projection = TethysFlow.build_projection(
+                projection = "lambert", lon_center = -63.5, lat_center = 44.5
+            ),
+            domain_lon = (-64.0, -63.0),
+            domain_lat = (44.0, 45.0),
+            target_lons = collect(range(-63.8, -63.2; length = 4)),
+            target_lats = collect(range(44.2, 44.8; length = 4))
+        )
+        Oceananigans.run!(sim_rep)
+        TethysFlow.flush_output_callback!(sim_rep)
+        @test all(
+            cb -> !(cb.func isa TethysFlow.TethysOutputCallback) ||
+                  isempty(cb.func.chunk_buffers),
+            values(sim_rep.callbacks)
+        )
+        local ds_rep = Tethys.load_dataset(
+            TethysFlow.output_zarr_path(rep_dir); backend = :zarr
+        )
+        local t_rep = ds_rep.variables["T"].data
+        @test size(t_rep, 1) == 4 && size(t_rep, 2) == 4
+        @test any(isnan, t_rep[:, :, 1, 1]) && any(isfinite, t_rep[:, :, 2, 1])
+        rm(rep_dir; recursive = true, force = true)
+    end
 end

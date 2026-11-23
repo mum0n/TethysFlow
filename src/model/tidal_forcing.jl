@@ -221,17 +221,9 @@ function _build_tidal_forcing(recipe::Symbol; kwargs...)
     return :unavailable
 end
 
-# ---------------------------------------------------------------------------------------
-# Recipe 1: harmonic reconstruction from the atlas.
-#
-# BENEFIT: the most physical of the three -- real per-edge amplitudes and phases read from
-#   TPXO, so the tide matches the domain instead of a constant. This is the form the model's
-#   relaxation was designed around, and the one whose amplitudes were measured for this
-#   shelf: 0.009-0.159 m/s on the eastern seaboard, 0.006-0.031 on the southern, up to
-#   0.713 m/s in the Bay of Fundy.
-# The sampled coefficients are rotated into the configured model axes on the host before
-#   the allocation-free evaluator reaches an Oceananigans kernel.
-# ---------------------------------------------------------------------------------------
+# --- Recipe 1: harmonic reconstruction from TPXO9/FES atlas ---
+# Per-edge amplitudes and phases are sampled from the atlas and rotated into the
+# model grid axes on the host prior to allocation-free GPU/CPU evaluation.
 function _tidal_forcing_harmonics(;
     grid = nothing,
     projection = nothing,
@@ -239,13 +231,24 @@ function _tidal_forcing_harmonics(;
     constituents::Vector{Symbol} = [:M2, :S2],
     active_edges::Union{Nothing, Vector{Symbol}} = nothing,
     time_interval = nothing,
+    tides_dir::AbstractString = "inputs",
     verbose::Bool = true
 )
     grid === nothing && return :unavailable
-    harmony_file = tpxo_constituent_file(tides_source)
-    isfile(harmony_file) || (verbose &&
-        println("Tides: no atlas at $(harmony_file); skipping the harmonics recipe.");
-        return :unavailable)
+    vel_candidates = String[
+        joinpath(tides_dir, "u_tpxo9.v1.nc"),
+        joinpath(tides_dir, "TPXO9_atlas_v2", "u_tpxo9.v1.nc"),
+        joinpath(tides_dir, "TPXO9_atlas_v2", "u_tpxo9_atlas_30_v2.nc"),
+        joinpath(tides_dir, "u_tpxo9_atlas_30_v2.nc"),
+        joinpath(tides_dir, "TPXO9_atlas_v2", "u_tpxo9_atlas_v2.nc"),
+        joinpath(tides_dir, "u_tpxo9_atlas_v2.nc"),
+    ]
+    idx = findfirst(isfile, vel_candidates)
+    if isnothing(idx)
+        verbose && println("Tides: no velocity atlas (u_tpxo9*.nc) found under $(tides_dir); skipping the harmonics recipe.")
+        return :unavailable
+    end
+    harmony_file = vel_candidates[idx]
 
     lon_range, lat_range = grid_geographic_bounds(grid; projection = projection)
     h = read_tidal_velocity_harmonics(
@@ -255,64 +258,38 @@ function _tidal_forcing_harmonics(;
     return tidal_velocity_coefficients(coeff)
 end
 
-# ---------------------------------------------------------------------------------------
-# Recipe 2: coefficient-grid reconstruction.
-#
-# This recipe uses the same projection-aware coefficient grid as the harmonics recipe; it is
-# retained as an explicit selector name for callers that want to record the chosen pathway.
-# ---------------------------------------------------------------------------------------
-function _tidal_forcing_coefficients(;
+# --- Recipe 2: coefficient-grid reconstruction (alias for harmonic recipe) ---
+function _tidal_forcing_coefficients(; kwargs...)
+    return _tidal_forcing_harmonics(; kwargs...)
+end
+
+# --- Recipe 3: analytic uniform sines (diagnostic/plumbing check only) ---
+# Spatially uniform forcing (u_tide = 0.12 sin(...)) is resonant on shallow shelves
+# and reaches 8-13 m/s on the Scotian Shelf; use only to verify boundary wiring.
+function _tidal_forcing_analytic(;
     grid = nothing,
     projection = nothing,
     tides_source::Symbol = :tpxo9,
     constituents::Vector{Symbol} = [:M2, :S2],
     active_edges::Union{Nothing, Vector{Symbol}} = nothing,
     time_interval = nothing,
-    verbose::Bool = true
-)
-    grid === nothing && return :unavailable
-    harmony_file = tpxo_constituent_file(tides_source)
-    isfile(harmony_file) || (verbose &&
-        println("Tides: no atlas at $(harmony_file); skipping the coefficients recipe.");
-        return :unavailable)
-
-    lon_range, lat_range = grid_geographic_bounds(grid; projection = projection)
-    harmonics = read_tidal_velocity_harmonics(
-        harmony_file; constituents = constituents, lon_range = lon_range, lat_range = lat_range)
-    x_range, y_range = model_coordinate_ranges(grid)
-    g = TidalCoefficientGrid(harmonics, x_range, y_range; projection = projection)
-    return tidal_velocity_coefficients(g)
-end
-
-# ---------------------------------------------------------------------------------------
-# Recipe 3: analytic sines, the form `OpenBoundaryConditions` already implements inline.
-#
-# BENEFIT: needs no data file and no grid, so it always runs. Useful as a smoke test that the
-#   relaxation plumbing is wired, and as a fallback that does not silently do nothing.
-# RISK: **this is the form that diverged.** `numerical_earth.jl` applies `u_tide =
-#   0.12 sin(...)` -- a spatially uniform amplitude at every point and every depth. On the
-#   Scotian Shelf that reached 8-13 m/s and tripped the divergence watchdog within six
-#   simulated hours; the same setup with tides off stayed at 0.4 m/s. Uniform forcing is
-#   resonant on a shallow shelf. Use this to test the plumbing, not to run physics.
-#
-# It is kept available because the point of the selector is that a failed recipe is a
-# one-word change. It is deliberately last, and deliberately labelled.
-# ---------------------------------------------------------------------------------------
-function _tidal_forcing_analytic(;
-    grid = nothing,
-    tides_source::Symbol = :tpxo9,
-    constituents::Vector{Symbol} = [:M2, :S2],
-    active_edges::Union{Nothing, Vector{Symbol}} = nothing,
-    time_interval = nothing,
+    tidal_u_amp::Real = 0.12,
+    tidal_v_amp::Real = 0.08,
+    s2_u_amp::Real = 0.05,
+    s2_v_amp::Real = 0.03,
     verbose::Bool = true
 )
     verbose && println("Tides: WARNING -- the analytic recipe is a spatially uniform " *
         "amplitude. It diverged on the Scotian Shelf (8-13 m/s, watchdog tripped within " *
         "6 simulated hours). Use it to test the plumbing, not to run physics.")
 
-    omega_M2 = 2π / 44712.0
-    omega_S2 = 2π / 43200.0
-    u(x, y, z, t) = 0.12 * sin(omega_M2 * Float64(t)) + 0.05 * sin(omega_S2 * Float64(t))
-    v(x, y, z, t) = 0.08 * cos(omega_M2 * Float64(t)) + 0.03 * cos(omega_S2 * Float64(t))
+    omega_M2 = get_tidal_frequency(:M2)
+    omega_S2 = get_tidal_frequency(:S2)
+    u_m2 = Float64(tidal_u_amp)
+    u_s2 = Float64(s2_u_amp)
+    v_m2 = Float64(tidal_v_amp)
+    v_s2 = Float64(s2_v_amp)
+    u(x, y, z, t) = u_m2 * sin(omega_M2 * Float64(t)) + u_s2 * sin(omega_S2 * Float64(t))
+    v(x, y, z, t) = v_m2 * cos(omega_M2 * Float64(t)) + v_s2 * cos(omega_S2 * Float64(t))
     return (u = u, v = v)
 end

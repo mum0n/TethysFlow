@@ -7,6 +7,7 @@ in Oceananigans.jl for coastal shelf domains.
 
 using Oceananigans
 using Oceananigans.Units
+using Oceananigans.BoundaryConditions: PerturbationAdvection, NormalFlowBoundaryCondition, ValueBoundaryCondition
 # `ContinuousForcing` and `Relaxation` live in `Oceananigans.Forcings`, which
 # Oceananigans `using`s internally but does not re-export at top level, so they are
 # imported by name.
@@ -39,19 +40,108 @@ struct CartesianSpongeMask <: Function
     active_south::Bool
 end
 Adapt.adapt_structure(to, s::CartesianSpongeMask) = s
+Oceananigans.Architectures.on_architecture(to, s::CartesianSpongeMask) = Adapt.adapt(to, s)
 
-struct TidalMask <: Function
+struct TidalMask{W} <: Function
     mask_bay::Bool
+    x0::Float64
+    inv_dx::Float64
+    nx::Int
+    y0::Float64
+    inv_dy::Float64
+    ny::Int
+    weights::W
 end
-Adapt.adapt_structure(to, m::TidalMask) = m
-@inline (m::TidalMask)(x, y, z) = m.mask_bay ? (is_in_bay_of_fundy(x, y) ? 0.0 : 1.0) : 1.0
+Adapt.adapt_structure(to, m::TidalMask) =
+    TidalMask(m.mask_bay, m.x0, m.inv_dx, m.nx, m.y0, m.inv_dy, m.ny,
+              Adapt.adapt(to, m.weights))
+Oceananigans.Architectures.on_architecture(
+    to::Oceananigans.Architectures.AbstractArchitecture,
+    m::TidalMask
+) = TidalMask(
+    m.mask_bay, m.x0, m.inv_dx, m.nx, m.y0, m.inv_dy, m.ny,
+    m.weights === nothing ? nothing : Oceananigans.Architectures.on_architecture(to, m.weights)
+)
+@inline function (m::TidalMask)(x, y, z)
+    (m.mask_bay && m.weights !== nothing) || return 1.0
+    ix = round(Int, (x - m.x0) * m.inv_dx) + 1
+    iy = round(Int, (y - m.y0) * m.inv_dy) + 1
+    i = ix < 1 ? 1 : (ix > m.nx ? m.nx : ix)
+    j = iy < 1 ? 1 : (iy > m.ny ? m.ny : iy)
+    @inbounds return m.weights[i, j]
+end
+
+function _build_tidal_mask(base_g, arch, mask_bay_of_fundy::Bool, projection)
+    mask_bay_of_fundy || return TidalMask(false, 0.0, 0.0, 0, 0.0, 0.0, 0, nothing)
+    cpu_g = arch isa GPU ? on_architecture(CPU(), base_g) : base_g
+    xs = collect(Float64, xnodes(cpu_g, Center()))
+    ys = collect(Float64, ynodes(cpu_g, Center()))
+    nx, ny = length(xs), length(ys)
+    x0 = xs[1]
+    inv_dx = nx > 1 ? 1.0 / (xs[2] - xs[1]) : 0.0
+    y0 = ys[1]
+    inv_dy = ny > 1 ? 1.0 / (ys[2] - ys[1]) : 0.0
+    planar_proj = projection !== nothing && is_planar(projection)
+    w_cpu = Matrix{Float64}(undef, nx, ny)
+    for j in 1:ny, i in 1:nx
+        lon, lat = planar_proj ? project_inverse(projection, xs[i], ys[j]) : (xs[i], ys[j])
+        w_cpu[i, j] = is_in_bay_of_fundy(lon, lat) ? 0.0 : 1.0
+    end
+    w_arch = on_architecture(arch, w_cpu)
+    return TidalMask(true, x0, inv_dx, nx, y0, inv_dy, ny, w_arch)
+end
 
 struct MaxMask{A, B} <: Function
     a::A
     b::B
 end
 Adapt.adapt_structure(to, m::MaxMask) = MaxMask(Adapt.adapt(to, m.a), Adapt.adapt(to, m.b))
+Oceananigans.Architectures.on_architecture(
+    to::Oceananigans.Architectures.AbstractArchitecture,
+    m::MaxMask
+) = MaxMask(
+    Oceananigans.Architectures.on_architecture(to, m.a),
+    Oceananigans.Architectures.on_architecture(to, m.b)
+)
 @inline (m::MaxMask)(x, y, z) = max(m.a(x, y, z), m.b(x, y, z))
+
+struct MinMask{A, B} <: Function
+    a::A
+    b::B
+end
+Adapt.adapt_structure(to, m::MinMask) = MinMask(Adapt.adapt(to, m.a), Adapt.adapt(to, m.b))
+Oceananigans.Architectures.on_architecture(
+    to::Oceananigans.Architectures.AbstractArchitecture,
+    m::MinMask
+) = MinMask(
+    Oceananigans.Architectures.on_architecture(to, m.a),
+    Oceananigans.Architectures.on_architecture(to, m.b)
+)
+@inline (m::MinMask)(x, y, z) = min(m.a(x, y, z), m.b(x, y, z))
+
+"""
+    VirtualSaltFlux{F} <: Function
+
+Callable top boundary flux mapping freshwater flux `E - P - R` (m s⁻¹) to
+Oceananigans upward-positive virtual salt flux `-S * fw`.
+"""
+struct VirtualSaltFlux{F} <: Function
+    fw::F
+    function VirtualSaltFlux{F}(fw::F) where F
+        (fw isa Real || fw isa Function) || throw(
+            ArgumentError("freshwater_flux must be a Real or Function, got $(typeof(fw)).")
+        )
+        return new{F}(fw)
+    end
+end
+VirtualSaltFlux(fw::F) where F = VirtualSaltFlux{F}(fw)
+Adapt.adapt_structure(to, v::VirtualSaltFlux) = VirtualSaltFlux(Adapt.adapt(to, v.fw))
+Oceananigans.Architectures.on_architecture(
+    to::Oceananigans.Architectures.AbstractArchitecture,
+    v::VirtualSaltFlux
+) = VirtualSaltFlux(Oceananigans.Architectures.on_architecture(to, v.fw))
+@inline (v::VirtualSaltFlux{<:Real})(x, y, t, S) = -Float64(S) * Float64(v.fw)
+@inline (v::VirtualSaltFlux)(x, y, t, S) = -Float64(S) * Float64(v.fw(x, y, t))
 
 @inline function (s::CartesianSpongeMask)(x, y, z)
     gamma_e = if !s.active_east || x <= (s.lon_max - s.sponge_width)
@@ -130,8 +220,8 @@ stepping, checkpointing and JLD2 output machinery and therefore only needs the m
   ```
   Relaxing interior horizontal velocities across steep shelf slopes (`∇H >> 0`) imposes severe
   artificial volume flux divergence, driving vertical velocities exceeding 5-10 m/s and collapsing Δt.
-  `:boundary` restricts tidal relaxation to the open boundary sponge layer, enabling barotropic
-  tidal waves to enter and propagate hydrostatically across the continental shelf. Pass `:interior`
+  `:boundary` restricts tidal relaxation to the open-boundary sponge layer so barotropic
+  tidal waves enter and propagate hydrostatically across the continental shelf. Pass `:interior`
   only when simulating closed unconstrained basins without lateral sponges.
 """
 
@@ -174,6 +264,222 @@ function _materialise_boundary_velocity(grid, source, face::Symbol; projection =
     end
     return fld
 end
+
+"""
+    MonthlyBoundaryInterpolator(monthly, t0_month)
+
+Time-periodic 12-month climatology interpolator for lateral boundary targets.
+Calling `itp(lon, lat, z)` evaluates at `t0_month`; calling `itp(lon, lat, z, t)`
+interpolates linearly between adjacent monthly climatology frames for `t` seconds
+after initialization.
+"""
+struct MonthlyBoundaryInterpolator <: Function
+    monthly::Vector{Function}
+    t0_month::Float64
+end
+
+function _monthly_blend_weights(t_seconds::Real, t0_month::Real)
+    sec_per_month = (365.25 * 86400.0) / 12.0
+    m_pos = mod(Float64(t0_month) - 1.0 + Float64(t_seconds) / sec_per_month, 12.0)
+    m0 = floor(Int, m_pos) + 1
+    m1 = mod1(m0 + 1, 12)
+    alpha = m_pos - floor(m_pos)
+    return m0, m1, alpha
+end
+
+function (itp::MonthlyBoundaryInterpolator)(lon::Real, lat::Real, z::Real)
+    m0, m1, alpha = _monthly_blend_weights(0.0, itp.t0_month)
+    v0 = Float64(itp.monthly[m0](lon, lat, z))
+    alpha == 0.0 && return v0
+    v1 = Float64(itp.monthly[m1](lon, lat, z))
+    return (1.0 - alpha) * v0 + alpha * v1
+end
+
+function (itp::MonthlyBoundaryInterpolator)(lon::Real, lat::Real, z::Real, t::Real)
+    m0, m1, alpha = _monthly_blend_weights(t, itp.t0_month)
+    v0 = Float64(itp.monthly[m0](lon, lat, z))
+    alpha == 0.0 && return v0
+    v1 = Float64(itp.monthly[m1](lon, lat, z))
+    return (1.0 - alpha) * v0 + alpha * v1
+end
+
+struct MonthlyBoundaryEntry
+    field::Field
+    source::MonthlyBoundaryInterpolator
+    cache::Dict{Int, Array{Float32, 3}}
+    obc_slices::Vector{Tuple{Symbol, Any}}
+end
+
+mutable struct MonthlyBoundaryUpdater
+    grid::Any
+    projection::Any
+    entries::Vector{MonthlyBoundaryEntry}
+    last_update_time::Float64
+end
+
+const _MODEL_BOUNDARY_UPDATERS = WeakKeyDict{Any, MonthlyBoundaryUpdater}()
+
+function _materialize_monthly_host_array(
+    field::Field,
+    itp_fn::Function,
+    grid,
+    projection
+)::Array{Float32, 3}
+    geographic_query = projection !== nothing && is_planar(projection)
+    base_g = grid isa ImmersedBoundaryGrid ? grid.underlying_grid : grid
+    cpu_grid = architecture(base_g) isa CPU ? base_g : on_architecture(CPU(), base_g)
+    LX, LY, LZ = Oceananigans.Fields.location(field)
+    host_f = Field{LX, LY, LZ}(cpu_grid)
+    set!(host_f, (x, y, z) -> begin
+        lon, lat = geographic_query ? project_inverse(projection, x, y) : (x, y)
+        Float64(itp_fn(lon, lat, z))
+    end)
+    return Array{Float32, 3}(interior(host_f))
+end
+
+function _update_obc_slices!(
+    obc_slices::Vector{Tuple{Symbol, Any}},
+    blended::Array{Float64, 3}
+)
+    for (edge, dev_slice) in obc_slices
+        host_slice = if edge === :west
+            Matrix{Float64}(@view blended[1, :, :])
+        elseif edge === :east
+            Matrix{Float64}(@view blended[end, :, :])
+        elseif edge === :south
+            Matrix{Float64}(@view blended[:, 1, :])
+        elseif edge === :north
+            Matrix{Float64}(@view blended[:, end, :])
+        else
+            continue
+        end
+        copyto!(dev_slice, host_slice)
+    end
+    return nothing
+end
+
+"""
+    update_monthly_boundary_targets!(sim)
+
+Update monthly climatological boundary sponge fields and open-boundary slices
+for `sim.model.clock.time`.
+"""
+function update_monthly_boundary_targets!(sim)
+    model = sim.model
+    updater = get(_MODEL_BOUNDARY_UPDATERS, model, nothing)
+    updater === nothing && return nothing
+    t_now = Float64(model.clock.time)
+    if isfinite(updater.last_update_time) && abs(t_now - updater.last_update_time) < 1.0
+        return nothing
+    end
+    for entry in updater.entries
+        m0, m1, alpha = _monthly_blend_weights(t_now, entry.source.t0_month)
+        if !haskey(entry.cache, m0)
+            entry.cache[m0] = _materialize_monthly_host_array(
+                entry.field, entry.source.monthly[m0], updater.grid, updater.projection
+            )
+        end
+        if alpha > 0.0 && !haskey(entry.cache, m1)
+            entry.cache[m1] = _materialize_monthly_host_array(
+                entry.field, entry.source.monthly[m1], updater.grid, updater.projection
+            )
+        end
+        for k in collect(keys(entry.cache))
+            (k != m0 && k != m1) && delete!(entry.cache, k)
+        end
+        a0 = entry.cache[m0]
+        blended = if alpha == 0.0
+            Float64.(a0)
+        else
+            a1 = entry.cache[m1]
+            Float64.((1.0 - alpha) .* a0 .+ alpha .* a1)
+        end
+        set!(entry.field, blended)
+        isempty(entry.obc_slices) || _update_obc_slices!(entry.obc_slices, blended)
+    end
+    updater.last_update_time = t_now
+    return nothing
+end
+
+function _extract_obc_slice(field::Field, edge::Symbol, arch)
+    arr = Array{Float64, 3}(interior(field))
+    host_slice = if edge === :west
+        Matrix{Float64}(@view arr[1, :, :])
+    elseif edge === :east
+        Matrix{Float64}(@view arr[end, :, :])
+    elseif edge === :south
+        Matrix{Float64}(@view arr[:, 1, :])
+    elseif edge === :north
+        Matrix{Float64}(@view arr[:, end, :])
+    else
+        error("Unsupported boundary edge :$(edge).")
+    end
+    return on_architecture(arch, host_slice)
+end
+
+function _apply_lateral_obcs!(
+    bcs::Dict{Symbol, Any},
+    var_sym::Symbol,
+    target_field::Field,
+    edges::Tuple{Vararg{Symbol}},
+    inflow_tau::Float64,
+    arch;
+    is_velocity::Bool = false
+)
+    isempty(edges) && return Tuple{Symbol, Any}[]
+    scheme = PerturbationAdvection(inflow_timescale = inflow_tau, outflow_timescale = Inf)
+    existing = get(bcs, var_sym, FieldBoundaryConditions())
+    bc_kwargs = Dict{Symbol, Any}()
+    for side in (:top, :bottom, :immersed, :east, :west, :north, :south)
+        hasproperty(existing, side) || continue
+        val = getproperty(existing, side)
+        val === nothing || (bc_kwargs[side] = val)
+    end
+    slices = Tuple{Symbol, Any}[]
+    for edge in edges
+        dev_slice = _extract_obc_slice(target_field, edge, arch)
+        push!(slices, (edge, dev_slice))
+        bc_kwargs[edge] = is_velocity ?
+            NormalFlowBoundaryCondition(dev_slice; scheme = scheme) :
+            ValueBoundaryCondition(dev_slice; scheme = scheme)
+    end
+    bcs[var_sym] = FieldBoundaryConditions(; bc_kwargs...)
+    return slices
+end
+struct NegatedSurfaceStress{F <: Function} <: Function
+    func::F
+end
+Adapt.adapt_structure(to, n::NegatedSurfaceStress) =
+    NegatedSurfaceStress(Adapt.adapt(to, n.func))
+Oceananigans.Architectures.on_architecture(
+    to::Oceananigans.Architectures.AbstractArchitecture,
+    n::NegatedSurfaceStress
+) = NegatedSurfaceStress(Oceananigans.Architectures.on_architecture(to, n.func))
+@inline (n::NegatedSurfaceStress)(x, y, t) = -n.func(x, y, t)
+@inline (n::NegatedSurfaceStress)(x, y, z, t) = -n.func(x, y, z, t)
+
+function _negate_surface_stress(x)
+    if x isa Oceananigans.BoundaryConditions.BoundaryCondition
+        return x
+    elseif x isa Real
+        return -Float64(x)
+    elseif x isa AbstractArray
+        return -x
+    elseif x isa TimeSeriesSurfaceStress
+        return TimeSeriesSurfaceStress(-Float64.(x.values), x.horizon, x.tstep)
+    elseif x isa Function
+        return NegatedSurfaceStress(x)
+    else
+        error("Unsupported surface wind stress type: $(typeof(x)).")
+    end
+end
+
+function _to_forcing_tuple(f::Oceananigans.Forcings.MultipleForcings)
+    return f.forcings
+end
+_to_forcing_tuple(f::Tuple) = f
+_to_forcing_tuple(f) = (f,)
+
 function build_hydrodynamic_model(
     grid;
     Δt::Real = 120.0,
@@ -181,6 +487,8 @@ function build_hydrodynamic_model(
     surface_wind_stress_y = 0.0,
     surface_wind_stress_frame::Symbol = :geographic,
     surface_heat_flux = 0.0,
+    surface_salinity_flux = 0.0,
+    freshwater_flux = nothing,
     tidal_forcing::Union{Nothing, NamedTuple} = nothing,
     sponge_forcing::Union{Nothing, NamedTuple} = nothing,
     ν::Real = 1e-2,
@@ -212,9 +520,11 @@ function build_hydrodynamic_model(
     boundary_velocities::Union{Nothing, NamedTuple} = nothing,
     mask_bay_of_fundy::Bool = false,
     active_boundaries = (:east, :west),
+    obc_type::Symbol = :flather_chapman,
     tidal_placement::Symbol = :boundary,
     cd_drag::Real = 2.5e-3,
     coriolis = nothing,
+    coriolis_latitude::Union{Nothing, Real} = nothing,
     projection = nothing,
 )
     active_tracers = (enable_o2 && !(:O2 in tracers)) ? (tracers..., :O2) : tracers
@@ -233,31 +543,51 @@ function build_hydrodynamic_model(
     eff_heat_flux = on_architecture(arch, surface_heat_flux)
 
     # Conversion factor from W/m^2 to kinematic heat flux (m*K/s): Q / (rho0 * cp)
-    rho0_cp = 1025.0 * 3991.0
+    rho0_cp = Float64(reference_density) * 3991.0
 
-    # Surface heat flux boundary condition
-    T_flux_bc = if eff_heat_flux isa Function && applicable(eff_heat_flux, 0.0, 0.0, 0.0, 0.0)
-        FluxBoundaryCondition(KinematicSurfaceHeatFlux(eff_heat_flux, rho0_cp), field_dependencies = :T)
+    # Surface heat flux boundary condition (Oceananigans top BCs omit z).
+    T_flux_bc = if eff_heat_flux isa BoundaryCondition
+        eff_heat_flux
+    elseif eff_heat_flux isa Function && applicable(eff_heat_flux, 0.0, 0.0, 0.0, 0.0)
+        FluxBoundaryCondition(
+            KinematicSurfaceHeatFlux(eff_heat_flux, rho0_cp),
+            field_dependencies = :T
+        )
+    elseif eff_heat_flux isa Function && applicable(eff_heat_flux, 0.0, 0.0, 0.0, 0.0, 0.0)
+        FluxBoundaryCondition(
+            (x, y, t, T) -> -eff_heat_flux(x, y, 0.0, t, T) / rho0_cp,
+            field_dependencies = :T,
+        )
     elseif eff_heat_flux isa Function
-        if applicable(eff_heat_flux, 0.0, 0.0, 0.0, 0.0, 0.0)
-            FluxBoundaryCondition(
-                (x, y, z, t, T) -> -eff_heat_flux(x, y, z, t, T) / rho0_cp,
-                field_dependencies = :T,
-            )
-        else
-            FluxBoundaryCondition(
-                (x, y, z, t) -> -eff_heat_flux(x, y, t) / rho0_cp,
-            )
-        end
+        FluxBoundaryCondition(KinematicSurfaceHeatFlux(eff_heat_flux, rho0_cp))
     elseif eff_heat_flux isa AbstractMatrix
         FluxBoundaryCondition(-eff_heat_flux ./ rho0_cp)
     else
         FluxBoundaryCondition(-Float64(eff_heat_flux) / rho0_cp)
     end
 
+    base_g = grid isa ImmersedBoundaryGrid ? grid.underlying_grid : grid
+    cpu_base_g = architecture(base_g) isa GPU ? on_architecture(CPU(), base_g) : base_g
+    (lon_min_grid, lon_max_grid), (lat_min_grid, lat_max_grid) =
+        if cpu_base_g isa Oceananigans.Grids.RectilinearGrid
+            (Float64(cpu_base_g.xᶠᵃᵃ[1]), Float64(cpu_base_g.xᶠᵃᵃ[cpu_base_g.Nx + 1])),
+            (Float64(cpu_base_g.yᵃᶠᵃ[1]), Float64(cpu_base_g.yᵃᶠᵃ[cpu_base_g.Ny + 1]))
+        else
+            grid_geographic_bounds(cpu_base_g; projection = projection)
+        end
+
     # Geographic center coordinates for local vector rotation
-    lon_c = isnothing(lon_range) ? 0.0 : 0.5 * (Float64(lon_range[1]) + Float64(lon_range[2]))
-    lat_c = isnothing(lat_range) ? 0.0 : 0.5 * (Float64(lat_range[1]) + Float64(lat_range[2]))
+    lon_c, lat_c = if !isnothing(lon_range) && !isnothing(lat_range)
+        (0.5 * (Float64(lon_range[1]) + Float64(lon_range[2])),
+         0.5 * (Float64(lat_range[1]) + Float64(lat_range[2])))
+    elseif projection !== nothing && is_planar(projection)
+        x_mid = 0.5 * (lon_min_grid + lon_max_grid)
+        y_mid = 0.5 * (lat_min_grid + lat_max_grid)
+        Float64.(project_inverse(projection, x_mid, y_mid))
+    else
+        (isnothing(lon_range) ? 0.0 : 0.5 * (Float64(lon_range[1]) + Float64(lon_range[2])),
+         isnothing(lat_range) ? 0.0 : 0.5 * (Float64(lat_range[1]) + Float64(lat_range[2])))
+    end
 
     surface_wind_stress_frame in (:geographic, :model_grid) || error(
         "surface_wind_stress_frame must be :geographic or :model_grid.")
@@ -274,31 +604,65 @@ function build_hydrodynamic_model(
         (surface_wind_stress_x, surface_wind_stress_y)
     end
 
-    eff_wind_x = on_architecture(arch, eff_wind_x)
-    eff_wind_y = on_architecture(arch, eff_wind_y)
+    # Oceananigans top FluxBoundaryCondition uses an upward-positive flux convention, so
+    # downward atmospheric stress inputs are negated before wrapping in FluxBoundaryCondition.
+    neg_wind_x = _negate_surface_stress(eff_wind_x)
+    neg_wind_y = _negate_surface_stress(eff_wind_y)
+
+    eff_wind_x = on_architecture(arch, neg_wind_x)
+    eff_wind_y = on_architecture(arch, neg_wind_y)
 
     u_bc = eff_wind_x isa BoundaryCondition ? eff_wind_x : FluxBoundaryCondition(eff_wind_x)
     v_bc = eff_wind_y isa BoundaryCondition ? eff_wind_y : FluxBoundaryCondition(eff_wind_y)
     T_bc = T_flux_bc
 
-    # Bottom drag: quadratic seabed friction via the Oceananigans `BulkDrag` boundary condition
-    bottom_drag_bc = BulkDrag(coefficient = Float64(cd_drag))
-
-    bcs = Dict{Symbol, Any}(
-        :u => FieldBoundaryConditions(; top = u_bc, bottom = bottom_drag_bc),
-        :v => FieldBoundaryConditions(; top = v_bc, bottom = bottom_drag_bc)
-    )
-    :T in active_tracers && (bcs[:T] = FieldBoundaryConditions(; top = T_bc))
-    user_bcs = NamedTuple{Tuple(keys(bcs))}(Tuple(bcs[k] for k in keys(bcs)))
-
-    # Extract grid bounds for sponge layer construction
-    base_g = grid isa ImmersedBoundaryGrid ? grid.underlying_grid : grid
-    (lon_min_grid, lon_max_grid), (lat_min_grid, lat_max_grid) = if base_g isa Oceananigans.Grids.RectilinearGrid
-        (Float64(minimum(base_g.xᶠᵃᵃ)), Float64(maximum(base_g.xᶠᵃᵃ))),
-        (Float64(minimum(base_g.yᵃᶠᵃ)), Float64(maximum(base_g.yᵃᶠᵃ)))
+    # Bottom drag: quadratic seabed friction via Oceananigans `BulkDrag` on both flat bottom
+    # and immersed seabed faces (shelf and bank topography resides on `immersed`).
+    bcs = if cd_drag > 0.0
+        bottom_drag_bc = BulkDrag(coefficient = Float64(cd_drag))
+        if grid isa ImmersedBoundaryGrid
+            imm_drag_bc = ImmersedBoundaryCondition(bottom = bottom_drag_bc)
+            Dict{Symbol, Any}(
+                :u => FieldBoundaryConditions(; top = u_bc, bottom = bottom_drag_bc,
+                                              immersed = imm_drag_bc),
+                :v => FieldBoundaryConditions(; top = v_bc, bottom = bottom_drag_bc,
+                                              immersed = imm_drag_bc)
+            )
+        else
+            Dict{Symbol, Any}(
+                :u => FieldBoundaryConditions(; top = u_bc, bottom = bottom_drag_bc),
+                :v => FieldBoundaryConditions(; top = v_bc, bottom = bottom_drag_bc)
+            )
+        end
     else
-        grid_geographic_bounds(base_g; projection = projection)
+        Dict{Symbol, Any}(
+            :u => FieldBoundaryConditions(; top = u_bc),
+            :v => FieldBoundaryConditions(; top = v_bc)
+        )
     end
+    :T in active_tracers && (bcs[:T] = FieldBoundaryConditions(; top = T_bc))
+    if :S in active_tracers
+        if !isnothing(freshwater_flux)
+            eff_fw = on_architecture(arch, freshwater_flux)
+            bcs[:S] = FieldBoundaryConditions(;
+                top = FluxBoundaryCondition(VirtualSaltFlux(eff_fw), field_dependencies = :S)
+            )
+        elseif !(surface_salinity_flux isa Real && surface_salinity_flux == 0.0)
+            eff_sal_flux = on_architecture(arch, surface_salinity_flux)
+            s_bc = if eff_sal_flux isa BoundaryCondition
+                eff_sal_flux
+            elseif eff_sal_flux isa Real
+                FluxBoundaryCondition(-Float64(eff_sal_flux))
+            elseif eff_sal_flux isa AbstractArray
+                FluxBoundaryCondition(-eff_sal_flux)
+            else
+                FluxBoundaryCondition(NegatedSurfaceStress(eff_sal_flux))
+            end
+            bcs[:S] = FieldBoundaryConditions(; top = s_bc)
+        end
+    end
+    monthly_entries = MonthlyBoundaryEntry[]
+    use_open_bcs = sponge_active && obc_type in (:flather_chapman, :radiation, :perturbation_advection)
 
     eff_sponge_width = if base_g isa Oceananigans.Grids.RectilinearGrid
         sponge_width < 10.0 ? Float64(sponge_width * 111_000.0) : Float64(sponge_width)
@@ -316,7 +680,7 @@ function build_hydrodynamic_model(
     # The tide is applied across the domain. When mask_bay_of_fundy is active, the hypertidal
     # shallows in the Bay of Fundy are masked to zero relaxation weight to prevent forcing
     # unphysical velocity shears near the immersed land boundary.
-    tidal_mask = mask_bay_of_fundy ? TidalMask(true) : TidalMask(false)
+    tidal_mask = _build_tidal_mask(base_g, arch, mask_bay_of_fundy, projection)
 
     # Sponge relaxation, expressed as an Oceananigans `Relaxation`.
     #
@@ -372,25 +736,48 @@ function build_hydrodynamic_model(
             lon_min_grid, lon_max_grid, lat_min_grid, lat_max_grid, eff_sponge_width,
             act_e, act_w, act_n, act_s
         )
-        u_target = _materialise_boundary_velocity(
-            grid,
-            if !isnothing(boundary_velocities) && haskey(boundary_velocities, :u)
-                boundary_velocities.u
-            else
-                u_ref
-            end, :x; projection = projection)
-        v_target = _materialise_boundary_velocity(
-            grid,
-            if !isnothing(boundary_velocities) && haskey(boundary_velocities, :v)
-                boundary_velocities.v
-            else
-                v_ref
-            end, :y; projection = projection)
+        u_src = if !isnothing(boundary_velocities) && haskey(boundary_velocities, :u)
+            boundary_velocities.u
+        else
+            u_ref
+        end
+        v_src = if !isnothing(boundary_velocities) && haskey(boundary_velocities, :v)
+            boundary_velocities.v
+        else
+            v_ref
+        end
+        u_target = _materialise_boundary_velocity(grid, u_src, :x; projection = projection)
+        v_target = _materialise_boundary_velocity(grid, v_src, :y; projection = projection)
+
+        if use_open_bcs
+            x_edges = Tuple(e for e in (:east, :west) if e in act_b_syms)
+            y_edges = Tuple(e for e in (:north, :south) if e in act_b_syms)
+            u_obc_slices = _apply_lateral_obcs!(
+                bcs, :u, u_target, x_edges, Float64(sponge_tau), arch; is_velocity = true
+            )
+            v_obc_slices = _apply_lateral_obcs!(
+                bcs, :v, v_target, y_edges, Float64(sponge_tau), arch; is_velocity = true
+            )
+        else
+            u_obc_slices = Tuple{Symbol, Any}[]
+            v_obc_slices = Tuple{Symbol, Any}[]
+        end
+
+        if u_src isa MonthlyBoundaryInterpolator
+            push!(monthly_entries, MonthlyBoundaryEntry(
+                u_target, u_src, Dict{Int, Array{Float32, 3}}(), u_obc_slices
+            ))
+        end
+        if v_src isa MonthlyBoundaryInterpolator
+            push!(monthly_entries, MonthlyBoundaryEntry(
+                v_target, v_src, Dict{Int, Array{Float32, 3}}(), v_obc_slices
+            ))
+        end
 
         # Disentangle the upstream inflow momentum forcing from the lateral radiation sponge.
         inflow_sponge_mask = CartesianSpongeMask(
             lon_min_grid, lon_max_grid, lat_min_grid, lat_max_grid, eff_sponge_width,
-            act_e, act_w, false, false
+            act_e, act_w, act_n, act_s
         )
 
         u_forcing = Relaxation(rate = relax_rate, mask = inflow_sponge_mask, target = u_target)
@@ -406,12 +793,11 @@ function build_hydrodynamic_model(
         # generates huge artificial volume flux divergences, forcing w to reach 4-10 m/s
         # at the continental shelf break, tripping the CFL limiter and collapsing Δt.
         #
-        # Under :boundary (the physical default), the tidal relaxation is restricted to
-        # the open boundary sponge zone (tidal_eff_mask = sponge_mask), allowing the
-        # barotropic tidal wave to enter and propagate into the domain dynamically and
-        # hydrostatically according to the shallow-water wave equations.
+        # Under :boundary (the physical default), tidal relaxation is restricted to the
+        # open-boundary sponge zone (tidal_eff_mask = sponge_mask) so barotropic tidal
+        # waves enter and propagate hydrostatically according to the shallow-water equations.
         tidal_eff_mask = if tidal_placement === :boundary
-            sponge_mask
+            mask_bay_of_fundy ? MinMask(sponge_mask, tidal_mask) : sponge_mask
         elseif tidal_placement === :interior
             tidal_mask
         else
@@ -419,77 +805,56 @@ function build_hydrodynamic_model(
             MaxMask(sponge_mask, tidal_mask)
         end
 
-        if !isnothing(u_tide_val)
-            if tidal_placement === :boundary
-                # The boundary is relaxed toward the SUM of the background velocity and the
-                # tide, because that is what "the boundary carries this current" means. Two
-                # separate RELAXATIONS would not do it: two relaxations settle on the
-                # WEIGHTED AVERAGE of their two targets, so the tidal amplitude at the
-                # boundary would arrive at half strength.
-                #
-                # The sum is written here as a relaxation toward the background field plus
-                # an ADDITIVE tidal term:
-                #
-                #     rate * (u_bnd + u_tide - u)
-                #   = rate * (u_bnd - u)   +   rate * u_tide
-                #
-                # The second term carries no -u in it, so the two together are the combined
-                # relaxation and not the average of two relaxations. It has to be additive
-                # rather than a second relaxation, because a sum is not reachable by two
-                # relaxations at any rates: their steady state is a weighted average of
-                # their targets, and a weighted average of a background and a tide is
-                # neither of them.
-                #
-                # The additive term is a `ContinuousForcing`, which applies the rate and
-                # the mask ITSELF: it adds `func(...)` to the tendency and ignores
-                # `parameters.rate` and `parameters.mask`. Its function also takes the
-                # parameters as its LAST argument, and a function of four arguments is
-                # called with five, which does not lower into a GPU kernel.
-                u_forcing = MultipleForcings(
-                    Relaxation(rate = relax_rate, mask = sponge_mask, target = u_target),
-                    ContinuousForcing(
-                        (x, y, z, t, p) -> p.rate * p.mask(x, y, z) * Float64(u_tide_val(x, y, z, t));
-                        parameters = (rate = relax_rate, mask = sponge_mask))
+        sponge_relax_rate = 1.0 / Float64(sponge_tau)
+        _add_tide_forcing(base_f, tide_val, dep_sym) = MultipleForcings(
+            base_f,
+            ContinuousForcing(
+                (x, y, z, t, vel_val, p) -> begin
+                    m = p.mask(x, y, z)
+                    m == 0.0 && return 0.0
+                    s = p.sponge(x, y, z)
+                    damping_rem = max(0.0, p.rate * m - p.sponge_rate * s)
+                    return p.rate * m * Float64(p.tide(x, y, z, t)) - damping_rem * vel_val
+                end;
+                field_dependencies = dep_sym,
+                parameters = (
+                    rate = tidal_relax_rate,
+                    sponge_rate = sponge_relax_rate,
+                    mask = tidal_eff_mask,
+                    sponge = sponge_mask,
+                    tide = tide_val
                 )
-            else
-                u_tide_target = u_tide_val
-                u_forcing = MultipleForcings(
-                    u_forcing,
-                    Relaxation(rate = tidal_relax_rate, mask = tidal_eff_mask, target = u_tide_target)
-                )
-            end
-        end
-        if !isnothing(v_tide_val)
-            if tidal_placement === :boundary
-                v_forcing = MultipleForcings(
-                    Relaxation(rate = relax_rate, mask = sponge_mask, target = v_target),
-                    ContinuousForcing(
-                        (x, y, z, t, p) -> p.rate * p.mask(x, y, z) * Float64(v_tide_val(x, y, z, t));
-                        parameters = (rate = relax_rate, mask = sponge_mask))
-                )
-            else
-                v_tide_target = v_tide_val
-                v_forcing = MultipleForcings(
-                    v_forcing,
-                    Relaxation(rate = tidal_relax_rate, mask = tidal_eff_mask, target = v_tide_target)
-                )
-            end
-        end
+            )
+        )
+        !isnothing(u_tide_val) && (u_forcing = _add_tide_forcing(u_forcing, u_tide_val, :u))
+        !isnothing(v_tide_val) && (v_forcing = _add_tide_forcing(v_forcing, v_tide_val, :v))
 
         composed_forcing = (; u = u_forcing, v = v_forcing)
     else
-        # No sponge. If tidal forcing is present, relax toward the prescribed tide;
-        # otherwise composed_forcing is empty.
+        # No open-boundary velocity sponge. If tidal forcing is present, apply boundary mask
+        # when requested (`:boundary`) and domain bounds exist; pass bitstype `u_tide_val`
+        # directly so `Adapt.adapt_structure` preserves GPU lowering.
+        act_b_syms = Tuple(Symbol(lowercase(string(b))) for b in active_boundaries)
+        standalone_tidal_mask = if tidal_placement === :boundary &&
+                                   !isnothing(lon_range) && !isnothing(lat_range)
+            CartesianSpongeMask(
+                lon_min_grid, lon_max_grid, lat_min_grid, lat_max_grid, eff_sponge_width,
+                :east in act_b_syms, :west in act_b_syms,
+                :north in act_b_syms, :south in act_b_syms
+            )
+        else
+            tidal_mask
+        end
         composed_forcing = NamedTuple()
         if !isnothing(u_tide_val)
             composed_forcing = merge(composed_forcing,
-                (; u = Relaxation(rate = tidal_relax_rate, mask = tidal_mask,
-                                  target = (x, y, z, t) -> Float64(u_tide_val(x, y, z, t)))))
+                (; u = Relaxation(rate = tidal_relax_rate, mask = standalone_tidal_mask,
+                                  target = u_tide_val)))
         end
         if !isnothing(v_tide_val)
             composed_forcing = merge(composed_forcing,
-                (; v = Relaxation(rate = tidal_relax_rate, mask = tidal_mask,
-                                  target = (x, y, z, t) -> Float64(v_tide_val(x, y, z, t)))))
+                (; v = Relaxation(rate = tidal_relax_rate, mask = standalone_tidal_mask,
+                                  target = v_tide_val)))
         end
     end
 
@@ -531,9 +896,27 @@ function build_hydrodynamic_model(
         # indexed as `target[i, j, k]` by the tendency kernel, with no run-time
         # interpolation in the kernel at all. `CenterField(grid)` has the same data layout
         # -- size and offsets -- as the tracers it relaxes.
+        planar_proj = projection !== nothing && is_planar(projection)
+        tr_edges = Tuple(e for e in (:east, :west, :north, :south) if e in act_b_syms)
         for (nm, itp) in pairs(boundary_tracers)
             target_field = CenterField(grid)
-            set!(target_field, (x, y, z) -> Float64(itp(x, y, z)))
+            set!(target_field, (x, y, z) -> begin
+                lon, lat = planar_proj ? project_inverse(projection, x, y) : (x, y)
+                Float64(itp(lon, lat, z))
+            end)
+            tr_slices = if use_open_bcs && nm in active_tracers
+                _apply_lateral_obcs!(
+                    bcs, nm, target_field, tr_edges, Float64(sponge_tau), arch;
+                    is_velocity = false
+                )
+            else
+                Tuple{Symbol, Any}[]
+            end
+            if itp isa MonthlyBoundaryInterpolator
+                push!(monthly_entries, MonthlyBoundaryEntry(
+                    target_field, itp, Dict{Int, Array{Float32, 3}}(), tr_slices
+                ))
+            end
             composed_forcing = merge(
                 composed_forcing,
                 (nm => Relaxation(rate = relax_rate, mask = sponge_mask,
@@ -542,25 +925,35 @@ function build_hydrodynamic_model(
         end
     end
 
-    # `composed_forcing` supplies the sponge/tide terms this function is responsible for, but a
-    # caller-supplied `u`/`v` forcing must not be silently discarded. Merge so that `composed_forcing`
-    # wins only for the components it actually defines and that the caller did not already set.
-    # (The previous unconditional `merge(forcing, composed_forcing)` overwrote caller forcing with
-    # `ZeroForcing` whenever the sponge was inactive, with no warning.)
-    additions = filter(p -> !haskey(forcing, p.first), pairs(composed_forcing))
-    merged_forcing = isempty(forcing) ? composed_forcing : merge(forcing, NamedTuple(additions))
+    # Combine `forcing` and `composed_forcing` via `MultipleForcings` when a field key appears
+    # in both (e.g., observation nudging plus lateral boundary sponge on `:T`).
+    merged_forcing = if isempty(forcing)
+        composed_forcing
+    elseif isempty(composed_forcing)
+        forcing
+    else
+        combined = Dict{Symbol, Any}()
+        for (k, v) in pairs(composed_forcing)
+            combined[k] = v
+        end
+        for (k, v) in pairs(forcing)
+            if haskey(combined, k)
+                combined[k] = MultipleForcings(_to_forcing_tuple(combined[k])...,
+                                             _to_forcing_tuple(v)...)
+            else
+                combined[k] = v
+            end
+        end
+        NamedTuple{Tuple(keys(combined))}(Tuple(combined[k] for k in keys(combined)))
+    end
 
     eff_closure = closure !== nothing ? closure : closure_scheme
-    vertical_closure = if eff_closure === nothing
-        ConvectiveAdjustmentVerticalDiffusivity(
-            VerticallyImplicitTimeDiscretization();
-            convective_κz = 1.0,
-            convective_νz = 1.0,
-            background_κz = Float64(κ),
-            background_νz = Float64(ν)
-        )
-    elseif eff_closure isa Symbol
-        eff_closure in (:nemotke, :catke, :tke) ? CATKEVerticalDiffusivity() :
+    active_closure = if eff_closure !== nothing && !(eff_closure isa Symbol)
+        eff_closure
+    else
+        vertical_closure = if eff_closure isa Symbol && eff_closure in (:nemotke, :catke, :tke)
+            CATKEVerticalDiffusivity()
+        else
             ConvectiveAdjustmentVerticalDiffusivity(
                 VerticallyImplicitTimeDiscretization();
                 convective_κz = 1.0,
@@ -568,20 +961,28 @@ function build_hydrodynamic_model(
                 background_κz = Float64(κ),
                 background_νz = Float64(ν)
             )
-    else
-        eff_closure
+        end
+        has_hdiff = Float64(horizontal_viscosity) > 0.0 ||
+                    Float64(horizontal_diffusivity) > 0.0
+        h_scalar = has_hdiff ? HorizontalScalarDiffusivity(
+            ν = Float64(horizontal_viscosity),
+            κ = Float64(horizontal_diffusivity)
+        ) : nothing
+        if eff_closure isa Symbol && eff_closure in (:smagorinsky, :smagorinsky_lilly)
+            has_hdiff ? (vertical_closure, SmagorinskyLilly(), h_scalar) :
+                (vertical_closure, SmagorinskyLilly())
+        elseif eff_closure isa Symbol && eff_closure in (:amd, :anisotropic_minimum_dissipation)
+            has_hdiff ? (vertical_closure, AnisotropicMinimumDissipation(), h_scalar) :
+                (vertical_closure, AnisotropicMinimumDissipation())
+        else
+            (vertical_closure, h_scalar === nothing ? HorizontalScalarDiffusivity(
+                ν = Float64(horizontal_viscosity),
+                κ = Float64(horizontal_diffusivity)
+            ) : h_scalar)
+        end
     end
-    # Prescribed horizontal eddy viscosity/diffusivity. The values are configuration, not
-    # closure internals: the Scotian Shelf break is an unstratified barotropic shelf edge at
-    # 2 km resolution, and the near-bottom jet that develops over its step is a grid-scale
-    # shear mode. A stratification-keyed closure (Smagorinsky/KPP) switches itself off in
-    # exactly that column. 100 m^2/s -- the value this was hard-coded to -- is the molecular-
-    # scale floor of a 2 km ocean model and does not damp the mode.
-    horizontal_closure = HorizontalScalarDiffusivity(
-        ν = Float64(horizontal_viscosity),
-        κ = Float64(horizontal_diffusivity)
-    )
-    active_closure = (vertical_closure, horizontal_closure)
+
+    user_bcs = NamedTuple{Tuple(keys(bcs))}(Tuple(bcs[k] for k in keys(bcs)))
 
     kwargs = Dict{Symbol, Any}(
         :closure => active_closure,
@@ -592,28 +993,46 @@ function build_hydrodynamic_model(
     )
     if coriolis !== nothing
         kwargs[:coriolis] = coriolis
+    elseif base_g isa Oceananigans.Grids.LatitudeLongitudeGrid
+        kwargs[:coriolis] = HydrostaticSphericalCoriolis()
     elseif base_g isa Oceananigans.Grids.RectilinearGrid
-        c_lat = if projection !== nothing && isdefined(projection, :lat_center)
+        x0 = 0.5 * (lon_min_grid + lon_max_grid)
+        y0 = 0.5 * (lat_min_grid + lat_max_grid)
+        c_lat = if !isnothing(coriolis_latitude)
+            Float64(coriolis_latitude)
+        elseif projection !== nothing && hasproperty(projection, :lat_center)
             Float64(projection.lat_center)
-        elseif !isnothing(lat_range)
-            0.5 * (Float64(lat_range[1]) + Float64(lat_range[2]))
+        elseif !isnothing(lat_range) || (projection !== nothing && is_planar(projection))
+            lat_c
         else
             44.5
         end
-        rot_deg = if projection !== nothing && isdefined(projection, :rotation_deg)
-            Float64(projection.rotation_deg)
-        elseif projection isa RotatedFrame
-            Float64(projection.angle_deg)
+        c_lon = if projection !== nothing && hasproperty(projection, :lon_center)
+            Float64(projection.lon_center)
+        elseif !isnothing(lon_range) || (projection !== nothing && is_planar(projection))
+            lon_c
+        else
+            -63.0
+        end
+        rot_deg = if projection !== nothing
+            Float64(grid_convergence_angle(projection, c_lon, c_lat))
         else
             0.0
         end
-        kwargs[:coriolis] = ProjectedBetaPlane(latitude = c_lat, angle_deg = rot_deg)
+        kwargs[:coriolis] = ProjectedBetaPlane(
+            latitude = c_lat, angle_deg = rot_deg, x0 = x0, y0 = y0
+        )
     end
     isnothing(free_surface) || (kwargs[:free_surface] = free_surface)
     isnothing(momentum_advection) || (kwargs[:momentum_advection] = momentum_advection)
     isnothing(tracer_advection) || (kwargs[:tracer_advection] = tracer_advection)
 
     model = HydrostaticFreeSurfaceModel(grid; kwargs...)
+    if !isempty(monthly_entries)
+        _MODEL_BOUNDARY_UPDATERS[model] = MonthlyBoundaryUpdater(
+            grid, projection, monthly_entries, 0.0
+        )
+    end
     return model
 end
 
@@ -621,10 +1040,10 @@ end
 
 """
     woa23_regridded_tracers(grid, temperature_file, salinity_file; oxygen_file=nothing)
-        -> (T = (x, y, z) -> …, S = (x, y, z) -> …, O_2 = (x, y, z) -> …)
+        -> (T = (x, y, z) -> …, S = (x, y, z) -> …, O2 = (x, y, z) -> …)
 Read a downloaded WOA23 (or WOA-series) climatology from NetCDF and return **callable
 interpolants** of conservative temperature `T` (°C), practical salinity `S` (PSU) and,
-optionally, dissolved oxygen `O_2` (µmol kg⁻¹) on the model grid.
+optionally, dissolved oxygen `O2` (µmol kg⁻¹) on the model grid.
 
 The returned callables take grid coordinates `(x, y, z)` in degrees East, degrees North
 and metres (negative down) and can be handed straight to `set!(model, T = …, S = …)`, which
@@ -652,8 +1071,8 @@ land or ice-covered cells do not poison neighbouring water cells with a huge neg
 - `oxygen_file`: Optional path to a NetCDF file with `o_an`.
 
 # Outputs
-- NamedTuple of callables, omitting `O_2` when `oxygen_file` is `nothing` or the model has no
-  `O_2` tracer.
+- NamedTuple of callables, omitting `O2` when `oxygen_file` is `nothing` or the model has no
+  `O2` tracer.
 """
 function woa23_regridded_tracers(
     grid,
@@ -677,11 +1096,11 @@ function woa23_regridded_tracers(
     out = (T = _grid_tracer_query(T_interp, lon_src, lat_src, dep_src; projection = projection),
            S = _grid_tracer_query(S_interp, lon_src, lat_src, dep_src; projection = projection))
 
-    if !isnothing(oxygen_file) && isfile(oxygen_file)
+    if !isnothing(oxygen_file) && ispath(oxygen_file)
         O_vals, _, _, _ = read_woa_variable(oxygen_file, "o_an")
         if size(O_vals) == size(T_vals)
             O_interp = build_woa_interpolator(O_vals, lon_src, lat_src, dep_src)
-            out = merge(out, (O_2 = _grid_tracer_query(O_interp, lon_src, lat_src, dep_src; projection = projection),))
+            out = merge(out, (O2 = _grid_tracer_query(O_interp, lon_src, lat_src, dep_src; projection = projection),))
         else
             @warn "Skipping dissolved oxygen: WOA23 oxygen grid $(size(O_vals)) does not match " *
                   "the temperature/salinity grid $(size(T_vals))."
@@ -698,28 +1117,36 @@ Interpolate one source field onto the model grid, given an interpolant `itp` ove
 `lon`, `lat` (degrees East/North) and `depth` (positive down). When `projection` is a planar
 map projection, `(x, y)` in grid metres are inverse-projected into `(lon, lat)` degrees.
 """
-function _grid_tracer_query(itp, lon, lat, depth; projection = nothing)
-    lo_z, hi_z = Float64(first(depth)), Float64(last(depth))
-    lo_y, hi_y = Float64(first(lat)), Float64(last(lat))
-    lo_x, hi_x = Float64(first(lon)), Float64(last(lon))
+function _frac_axis_index(v::AbstractVector{Float64}, t::Float64)
+    n = length(v)
+    n <= 1 && return 1.0
+    t <= v[1] && return 1.0
+    t >= v[n] && return Float64(n)
+    i = searchsortedlast(v, t)
+    i >= n && return Float64(n)
+    a, b = v[i], v[i + 1]
+    return b == a ? Float64(i) : Float64(i) + (t - a) / (b - a)
+end
 
-    to_index(v) = t -> clamp(searchsortedlast(v, Float64(t)), 1, length(v))
-    to_ix, to_iy, to_iz = to_index(lon), to_index(lat), to_index(depth)
+function _grid_tracer_query(itp, lon, lat, depth; projection = nothing)
+    lon_v = Float64.(lon)
+    lat_v = Float64.(lat)
+    dep_v = Float64.(depth)
 
     if projection !== nothing && is_planar(projection)
         return (x, y, z) -> begin
             lon_pt, lat_pt = project_inverse(projection, x, y)
             itp(
-                to_iz(clamp(-Float64(z), lo_z, hi_z)),
-                to_iy(clamp(Float64(lat_pt), lo_y, hi_y)),
-                to_ix(clamp(Float64(lon_pt), lo_x, hi_x))
+                _frac_axis_index(dep_v, -Float64(z)),
+                _frac_axis_index(lat_v, Float64(lat_pt)),
+                _frac_axis_index(lon_v, Float64(lon_pt))
             )
         end
     else
         return (x, y, z) -> itp(
-            to_iz(clamp(-Float64(z), lo_z, hi_z)),
-            to_iy(clamp(Float64(y), lo_y, hi_y)),
-            to_ix(clamp(Float64(x), lo_x, hi_x))
+            _frac_axis_index(dep_v, -Float64(z)),
+            _frac_axis_index(lat_v, Float64(y)),
+            _frac_axis_index(lon_v, Float64(x))
         )
     end
 end
@@ -869,12 +1296,13 @@ function read_woa_variable(filepath::AbstractString, varname::AbstractString; mo
                 "$(join(want, ", ")) plus a single time axis.")
             taxis = findfirst(==(time_dim[1]), dnames)   # position of time, not its name
             ntime = size(raw, taxis)
-            (ntime == 1 || month in 1:12) || error(
-                "Variable '$(varname)' has $(ntime) time steps; pass month = 1:12 to choose " *
-                "one. Refusing to average or to guess, because a boundary target that silently " *
-                "averaged twelve months would not be the stated period.")
-            tsel = ntime == 1 ? 1 : clamp(month, 1, ntime)
-            raw = taxis == 4 ? raw[:, :, :, tsel] : permutedims(raw, (tsel, 4, 1, 2, 3))[1, :, :, :]
+            (ntime == 1 || 1 <= month <= ntime) || error(
+                "Variable '$(varname)' has $(ntime) time steps; requested month=$(month) is out of range 1:$(ntime).")
+            tsel = ntime == 1 ? 1 : month
+            rem_dnames = [dnames[k] for k in 1:4 if k != taxis]
+            raw3 = Array(selectdim(raw, taxis, tsel))
+            perm = ntuple(k -> findfirst(==(want[k]), rem_dnames), 3)
+            raw = permutedims(raw3, perm)
         elseif length(dnames) == 3
             sort(dnames) == sort(want) || error(
                 "Variable '$(varname)' has dimensions $(join(dnames, ", ")); expected " *
@@ -933,15 +1361,27 @@ function _read_woa_variable_zarr(filepath::AbstractString, varname::AbstractStri
     # `keys`, so the members are enumerated from those dicts. Variables and axes are both
     # arrays here (the WOA store has no subgroups), so one list serves for probing both.
     members = String[]
-    for k in keys(g.arrays); push!(members, String(k)); end
-    for k in keys(g.groups); push!(members, String(k)); end
+    for k in keys(g.arrays)
+        push!(members, String(k))
+    end
+    for k in keys(g.groups)
+        push!(members, String(k))
+    end
     sort!(members)
     hasfield = s -> s in members
 
     # The variable the caller named, then the aliases this reader serves: a run asks for
     # `t_an`/`thetao`/`temperature` depending on which product it read. A caller-named
     # variable wins outright, because it knows which product it opened.
-    probe = unique([varname, "t_an", "thetao", "temperature"])
+    probe = if varname in ("t_an", "thetao", "temperature")
+        unique([varname, "t_an", "thetao", "temperature"])
+    elseif varname in ("s_an", "so", "salinity")
+        unique([varname, "s_an", "so", "salinity"])
+    elseif varname in ("o_an", "o2", "oxygen")
+        unique([varname, "o_an", "o2", "oxygen"])
+    else
+        [varname]
+    end
     hit = findfirst(hasfield, probe)     # the position, not the name
     isnothing(hit) && error(
         "None of $(join(probe, "/")) is present in $(basename(filepath)); it holds " *
@@ -962,16 +1402,31 @@ function _read_woa_variable_zarr(filepath::AbstractString, varname::AbstractStri
         "(the length-$(length(lon)) longitude axis, the length-$(length(lat)) latitude axis and " *
         "the length-$(length(depth)) depth axis) or 4 with a time axis.")
 
-    # Resolve each dimension to an axis by length, not by position: a store written in a
-    # different order has the same axes in a different order, and the NetCDF path verifies
-    # this by var while here it can only be verified by size.
-    pos_of(n) = let want = n == :lon ? length(lon) : n == :lat ? length(lat) : length(depth)
+    # Resolve each dimension to an axis using Zarr `_ARRAY_DIMENSIONS` when present,
+    # falling back to axis-length matching (with standard order disambiguation if lon/lat
+    # happen to share the same length).
+    arr_dims = hasproperty(z, :attrs) ?
+        get(z.attrs, "_ARRAY_DIMENSIONS", nothing) : nothing
+    pos_of(n) = begin
+        if arr_dims !== nothing
+            names = n == :lon ? ("lon", "longitude", "x") :
+                    n == :lat ? ("lat", "latitude", "y") :
+                                ("depth", "z", "lev", "depths")
+            idx = findfirst(d -> lowercase(string(d)) in names, arr_dims)
+            idx !== nothing && return idx
+        end
+        want = n == :lon ? length(lon) : n == :lat ? length(lat) : length(depth)
         hits = findall(==(want), size(raw))
-        length(hits) == 1 || error(
-            "Variable $(var) is $(size(raw)) and does not have exactly one axis of length " *
+        if length(hits) == 1
+            return hits[1]
+        elseif length(hits) == 2 && length(lon) == length(lat) && (n == :lon || n == :lat)
+            return n == :lon ? hits[1] : hits[2]
+        end
+        error(
+            "Variable $(var) is $(size(raw)) and does not have an unambiguous axis of length " *
             "$(want) to match $(n). The axes it declares are $(size(raw)); the coordinate " *
-            "variables are lon=$(length(lon)), lat=$(length(lat)), depth=$(length(depth)).")
-        hits[1]
+            "variables are lon=$(length(lon)), lat=$(length(lat)), depth=$(length(depth))."
+        )
     end
     ilon, ilat, idep = pos_of(:lon), pos_of(:lat), pos_of(:depth)
     other = setdiff(1:nd, (ilon, ilat, idep))
@@ -983,11 +1438,9 @@ function _read_woa_variable_zarr(filepath::AbstractString, varname::AbstractStri
         # A time axis, or a singleton the writer left in place. A genuine 12-month axis is
         # selected by `month`; a singleton is dropped.
         ntime = size(raw, other[1])
-        ntime == 1 || month in 1:12 || error(
-            "Variable $(var) has $(ntime) time steps; pass month = 1:12 to choose one. " *
-            "Refusing to average or to guess, because a boundary target that silently averaged " *
-            "twelve months would not be the stated period.")
-        tsel = clamp(month, 1, ntime)
+        (ntime == 1 || 1 <= month <= ntime) || error(
+            "Variable $(var) has $(ntime) time steps; requested month=$(month) is out of range 1:$(ntime).")
+        tsel = ntime == 1 ? 1 : month
     end
     lld = if !isempty(other)
         # Bring the array to (time, lon, lat, depth), then index the time step. `A[tsel, :, :, :]`
@@ -1063,6 +1516,10 @@ function build_woa_interpolator(values::AbstractArray, lon, lat, depth)
             continue
         end
         first_ok, last_ok = first(ok), last(ok)
+        # Above the shallowest observation: hold the shallowest valid value.
+        for k in 1:(first_ok - 1)
+            col[k] = col[first_ok]
+        end
         # Below the seabed: hold the deepest observation.
         for k in (last_ok + 1):nz
             col[k] = col[last_ok]
@@ -1078,7 +1535,9 @@ function build_woa_interpolator(values::AbstractArray, lon, lat, depth)
             while hi <= last_ok && isnan(col[hi])
                 hi += 1
             end
-            col[k] = col[lo] + (col[hi] - col[lo]) * (k - lo) / (hi - lo)
+            d_span = depth[hi] - depth[lo]
+            frac = d_span != 0.0 ? (depth[k] - depth[lo]) / d_span : (k - lo) / (hi - lo)
+            col[k] = col[lo] + (col[hi] - col[lo]) * frac
         end
     end
 
@@ -1103,7 +1562,8 @@ function _clamped_bracket(axis::AbstractVector{<:Real}, x::Real)
     xf = Float64(x)
     xf <= axis[1] && return (1, 1, 0.0)
     xf >= axis[n] && return (n, n, 0.0)
-    i = clamp(searchsortedlast(axis, xf), 1, n - 1)
+    raw = searchsortedlast(axis, xf)
+    i = ifelse(raw < 1, 1, ifelse(raw >= n, n - 1, raw))
     a, b = Float64(axis[i]), Float64(axis[i+1])
     return (i, i + 1, b == a ? 0.0 : (xf - a) / (b - a))
 end
@@ -1120,13 +1580,20 @@ function _trilinear(vals::AbstractArray{<:Real, 3}, ax, ay, az, x, y, z)
     i0, i1, fx = _clamped_bracket(ax, x)
     j0, j1, fy = _clamped_bracket(ay, y)
     k0, k1, fz = _clamped_bracket(az, z)
-    c000 = @inbounds vals[k0, j0, i0]; c100 = @inbounds vals[k0, j0, i1]
-    c010 = @inbounds vals[k0, j1, i0]; c110 = @inbounds vals[k0, j1, i1]
-    c001 = @inbounds vals[k1, j0, i0]; c101 = @inbounds vals[k1, j0, i1]
-    c011 = @inbounds vals[k1, j1, i0]; c111 = @inbounds vals[k1, j1, i1]
-    c00 = c000 + fx * (c100 - c000); c10 = c010 + fx * (c110 - c010)
-    c01 = c001 + fx * (c101 - c001); c11 = c011 + fx * (c111 - c011)
-    c0 = c00 + fy * (c10 - c00); c1 = c01 + fy * (c11 - c01)
+    c000 = @inbounds vals[k0, j0, i0]
+    c100 = @inbounds vals[k0, j0, i1]
+    c010 = @inbounds vals[k0, j1, i0]
+    c110 = @inbounds vals[k0, j1, i1]
+    c001 = @inbounds vals[k1, j0, i0]
+    c101 = @inbounds vals[k1, j0, i1]
+    c011 = @inbounds vals[k1, j1, i0]
+    c111 = @inbounds vals[k1, j1, i1]
+    c00 = c000 + fx * (c100 - c000)
+    c10 = c010 + fx * (c110 - c010)
+    c01 = c001 + fx * (c101 - c001)
+    c11 = c011 + fx * (c111 - c011)
+    c0 = c00 + fy * (c10 - c00)
+    c1 = c01 + fy * (c11 - c01)
     return c0 + fz * (c1 - c0)
 end
 
@@ -1137,7 +1604,7 @@ Refuse a boundary field that is structurally incapable of being an ocean.
 
 This exists because a boundary file once came out of the download path with 5 depth levels
 and no horizontal variation whatsoever: T = 14.0 and S = 31.5 at every point of an 18 x 8.5
-degree box. It parsed cleanly, interpolated cleanly, and would have relaxed the sponge band
+degree box. It parsed and interpolated without error, and would have relaxed the sponge band
 toward a constant while every downstream number looked entirely reasonable. Nothing about the
 *use* of that file reveals the problem, so it has to be caught at the point of loading.
 
@@ -1165,12 +1632,15 @@ function _check_boundary_field_is_real(path::AbstractString, vals::AbstractArray
     # Surface layer only: the whole-column spread would be dominated by the vertical
     # gradient and would not detect a horizontally constant field.
     surface = @view vals[1, :, :]
-    spread = maximum(surface) - minimum(surface)
+    finite_surf = filter(isfinite, vec(surface))
+    isempty(finite_surf) && error(
+        "Boundary field $(what) in $(basename(path)) contains no finite surface values.")
+    spread = maximum(finite_surf) - minimum(finite_surf)
     spread < 1.0e-3 && error(
-        "Boundary field $(what) in $(basename(path)) is identical at every point of the " *
-        "domain at the surface (spread $(round(spread, digits=6))). A real climatology varies " *
-        "horizontally, so this file is a stub or a default rather than data. Refusing rather " *
-        "than relaxing the sponge toward a constant.")
+        "Boundary field $(what) in $(basename(path)) is identical at every valid point " *
+        "of the domain surface (spread $(round(spread, digits=6))). A real climatology " *
+        "varies horizontally, so this file is a stub or a default rather than data. " *
+        "Refusing rather than relaxing the sponge toward a constant.")
     return nothing
 end
 
@@ -1272,41 +1742,56 @@ function build_boundary_tracer_interpolators(T_path::AbstractString,
     _check_boundary_field_is_real(T_path, Tv, T_name)
     _check_boundary_field_is_real(S_path, Sv, S_name)
 
-    t_offset = NCDatasets.NCDataset(T_path, "r") do ds
-        haskey(ds, T_name) || error("$(basename(T_path)) has no variable $(T_name).")
-        _temperature_to_celsius_offset(get(ds[T_name].attrib, "units", ""))
+    t_offset = if isdir(T_path) && isfile(joinpath(T_path, ".zgroup"))
+        ds_z = Tethys.load_dataset(T_path; backend = :zarr)
+        key_z = haskey(ds_z.variables, T_name) ? T_name :
+                first(filter(n -> haskey(ds_z.variables, n), ("t_an", "thetao", "temperature")))
+        _temperature_to_celsius_offset(get(ds_z.variables[key_z].attrs, "units", "degree_Celsius"))
+    else
+        NCDatasets.NCDataset(T_path, "r") do ds
+            haskey(ds, T_name) || error("$(basename(T_path)) has no variable $(T_name).")
+            _temperature_to_celsius_offset(get(ds[T_name].attrib, "units", ""))
+        end
     end
 
-    # Land mask repair.
+    # Land and sub-bottom mask repair.
     #
-    # WOA23 marks land with `Missing`, which the reader turns into NaN, and a shelf domain
-    # like the Scotian Shelf is bordered by masked cells. `_trilinear` returns NaN if *any*
-    # of its eight corners is masked, so a single masked neighbour anywhere in the sponge band
-    # would propagate NaN into the model -- and a NaN in a `Relaxation` target is not a small
-    # error, it poisons the run.
-    #
-    # Two stages, in this order:
-    #   1. each column is filled from its own valid depths, so a coastal column keeps the
-    #      profile it does have rather than being flattened to a global average;
-    #   2. columns masked over their entire depth range carry no information at all, so they
-    #      take the mean of the whole field.
+    # Each water column is extrapolated from its nearest valid depths (downward from the
+    # deepest valid water sample below the seabed and upward from the shallowest valid sample
+    # above) so subsurface seabed levels retain deep-water properties rather than absorbing a
+    # column mean biased toward the warm surface layer. Fully masked columns use the domain
+    # valid mean.
     for V in (Tv, Sv)
         global_valid = filter(!isnan, V)
         isempty(global_valid) && error(
             "Boundary hydrography contains no valid values at all; the source file is empty " *
             "or entirely masked.")
         global_mean = sum(global_valid) / length(global_valid)
+        nz_v = size(V, 1)
         for j in axes(V, 2), i in axes(V, 3)
             col = @view V[:, j, i]
-            bad = findall(isnan, col)
-            isempty(bad) && continue
-            valid = filter(!isnan, col)
-            col[bad] .= isempty(valid) ? global_mean : sum(valid) / length(valid)
+            any(isnan, col) || continue
+            first_v = findfirst(!isnan, col)
+            if first_v === nothing
+                col .= global_mean
+                continue
+            end
+            for k in 1:(first_v - 1)
+                col[k] = col[first_v]
+            end
+            last_val = col[first_v]
+            for k in (first_v + 1):nz_v
+                if isnan(col[k])
+                    col[k] = last_val
+                else
+                    last_val = col[k]
+                end
+            end
         end
-end
+    end
 
-    Tf = (x, y, z) -> _trilinear(Tv, lon, lat, depth, x, y, z) + t_offset
-    Sf = (x, y, z) -> _trilinear(Sv, lon, lat, depth, x, y, z)
+    Tf = (x, y, z) -> _trilinear(Tv, lon, lat, depth, x, y, abs(Float64(z))) + t_offset
+    Sf = (x, y, z) -> _trilinear(Sv, lon, lat, depth, x, y, abs(Float64(z)))
     return (; T = Tf, S = Sf)
 end
 
@@ -1493,16 +1978,25 @@ function set_initial_stratification!(
     slope_temperature::Union{Nothing, Real} = nothing,
     slope_temp::Union{Nothing, Real} = nothing,
     temperature_gradient::Union{Nothing, Real} = nothing,
-    temp_stratification::Union{Nothing, Real} = nothing,
+    temp_stratification::Union{Nothing, Real, Function} = nothing,
     salinity::Union{Real, Function} = 33.0,
     lon_range::Union{Nothing, Tuple} = nothing,
     lat_range::Union{Nothing, Tuple} = nothing,
     stratification_type::Symbol = :three_layer,
+    projection = nothing,
     kwargs...
 )
-    # Resolve domain bounds
-    lon_min, lon_max = isnothing(lon_range) ? (-71.0, -53.0) : Float64.(lon_range)
-    lat_min, lat_max = isnothing(lat_range) ? (40.0, 48.5) : Float64.(lat_range)
+    planar_proj = projection !== nothing && is_planar(projection)
+    base_g = model.grid isa ImmersedBoundaryGrid ? model.grid.underlying_grid : model.grid
+    cpu_base_g = architecture(base_g) isa GPU ? on_architecture(CPU(), base_g) : base_g
+    g_lon_bnds, g_lat_bnds = if cpu_base_g isa Oceananigans.Grids.RectilinearGrid && !planar_proj
+        (Float64(cpu_base_g.xᶠᵃᵃ[1]), Float64(cpu_base_g.xᶠᵃᵃ[cpu_base_g.Nx + 1])),
+        (Float64(cpu_base_g.yᵃᶠᵃ[1]), Float64(cpu_base_g.yᵃᶠᵃ[cpu_base_g.Ny + 1]))
+    else
+        grid_geographic_bounds(cpu_base_g; projection = projection)
+    end
+    lon_min, lon_max = isnothing(lon_range) ? g_lon_bnds : Float64.(lon_range)
+    lat_min, lat_max = isnothing(lat_range) ? g_lat_bnds : Float64.(lat_range)
 
     if lon_min >= lon_max || lat_min >= lat_max
         error("Invalid domain bounds: lon_range=$(lon_range), lat_range=$(lat_range)")
@@ -1518,9 +2012,10 @@ function set_initial_stratification!(
     end
 
     # Resolve vertical temperature gradient (default 0.01 °C/m)
+    custom_temp_fn = temp_stratification isa Function ? temp_stratification : nothing
     dT_dz = if !isnothing(temperature_gradient)
         Float64(temperature_gradient)
-    elseif !isnothing(temp_stratification)
+    elseif temp_stratification isa Real
         Float64(temp_stratification)
     else
         0.01
@@ -1568,19 +2063,22 @@ function set_initial_stratification!(
 
     # Deep water relaxation scale (m)
     h_scale = (dT_dz > 0.0 && T_slope > T_cil_edge) ?
-        max(50.0, min(500.0, (T_slope - T_cil_edge) / dT_dz)) : 100.0
+        (T_slope - T_cil_edge) / dT_dz : 100.0
 
-    function temp_profile(lon, lat, z)
+    function temp_profile(x, y, z)
+        !isnothing(custom_temp_fn) && return Float64(custom_temp_fn(z))
+        lon, lat = planar_proj ? project_inverse(projection, x, y) : (x, y)
         dx = lon_max - lon_min
         dy = lat_max - lat_min
-        x_norm = max(0.0, min(1.0, (lon - lon_min) / dx))
-        y_norm = max(0.0, min(1.0, (lat - lat_min) / dy))
+        x_norm = (lon - lon_min) / dx
+        y_norm = (lat - lat_min) / dy
         δT_h = ΔT_cross * x_norm - ΔT_along * y_norm
 
         T_surf = T0 + δT_h
 
         if stratification_type == :linear
-            return T_surf + dT_dz * z
+            t_lin = T_surf + dT_dz * z
+            return (!isnothing(b_temp) && dT_dz >= 0.0) ? max(b_temp, t_lin) : t_lin
         end
 
         # Three-layer Northwest Atlantic / Scotian Shelf structure (Petrie & Drinkwater 1993)
@@ -1608,9 +2106,10 @@ function set_initial_stratification!(
     sal_profile = if salinity isa Function
         salinity
     else
-        function(lon, lat, z)
+        function(x, y, z)
+            lon, _ = planar_proj ? project_inverse(projection, x, y) : (x, y)
             dx = lon_max - lon_min
-            x_norm = max(0.0, min(1.0, (lon - lon_min) / dx))
+            x_norm = (lon - lon_min) / dx
             S_cross = ΔS_cross * x_norm
             # Salinity increases with depth to guarantee static gravitational stability: ∂ρ/∂z ≤ 0
             S_depth = ΔS_deep * (1.0 - exp(-abs(z) / 150.0))
@@ -1623,11 +2122,12 @@ function set_initial_stratification!(
         if o2_input isa Function
             o2_input
         elseif o2_input isa Real
-            (lon, lat, z) -> Float64(o2_input)
+            (x, y, z) -> Float64(o2_input)
         else
-            function(lon, lat, z)
+            function(x, y, z)
+                lon, _ = planar_proj ? project_inverse(projection, x, y) : (x, y)
                 dx = lon_max - lon_min
-                x_norm = max(0.0, min(1.0, (lon - lon_min) / dx))
+                x_norm = (lon - lon_min) / dx
                 # Well-oxygenated surface & CIL (~300 umol/kg), deeper slope/basin depletion
                 o2_surf = 305.0 - 15.0 * x_norm
                 o2_dep = 100.0 * (1.0 - exp(-abs(Float64(z)) / 150.0))
