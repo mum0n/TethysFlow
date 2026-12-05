@@ -149,4 +149,15 @@ using TethysFlow
         dphase = mod2pi(p1_eq.v0 - k1_eq.v0 + pi) - pi
         @test abs(abs(dphase) - pi) < 0.1
     end
+
+    @testset "CLI --all includes visualization segment" begin
+        cli_mod = Module(:_TethysFlowCLITest)
+        Base.include(cli_mod, joinpath(@__DIR__, "..", "TethysFlowRun.jl"))
+        f_all = cli_mod.parse_args(["--all", "--config=scotian_shelf"])
+        @test f_all["all"] == true
+        @test cli_mod.resolve_requested_segments(f_all) == ["all"]
+        f_viz = cli_mod.parse_args(["--viz"])
+        @test f_viz["viz"] == true
+        @test isempty(cli_mod.resolve_requested_segments(f_viz))
+    end
 end

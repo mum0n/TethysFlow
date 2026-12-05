@@ -55,3 +55,17 @@ function resolve_architecture(
         end
     end
 end
+
+"""
+    reclaim_gpu_memory!()
+
+Run a full host garbage collection sweep and release cached unused allocations from the
+CUDA device memory pool when a functional CUDA device is active.
+"""
+function reclaim_gpu_memory!()
+    if CUDA.functional()
+        GC.gc(true)
+        CUDA.reclaim()
+    end
+    return nothing
+end

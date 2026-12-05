@@ -557,11 +557,37 @@ function build_immersed_grid_from_real_data(
         perm = Tethys.dim_permutation(elev_ga.dims, :lon, :lat)
         lon_c, _ = Tethys.axis(ds, :lon)
         lat_c, _ = Tethys.axis(ds, :lat)
-        raw_any = Array(elev_ga.data)
-        any(ismissing, raw_any) && error("Bathymetry variable '$(elev_var)' contains missing values.")
-        raw = Float64.(raw_any)
-        elev = ndims(raw) == 1 ? reshape(raw, :, 1) : permutedims(raw, perm)
-        (elev, lon_c, lat_c)
+        tol = 0.15
+        src_sym = source === nothing ? :auto : Symbol(lowercase(string(source)))
+        res_ok = !(src_sym in (:nwa_bathymetry, :nwa)) || (
+            length(lon_c) >= 2 && length(lat_c) >= 2 &&
+            abs(Float64(lon_c[end]) - Float64(lon_c[1])) / (length(lon_c) - 1) <= 0.03 &&
+            abs(Float64(lat_c[end]) - Float64(lat_c[1])) / (length(lat_c) - 1) <= 0.03
+        )
+        bounds_ok = !isempty(lon_c) && !isempty(lat_c) &&
+                    minimum(lon_c) <= Float64(lon_range[1]) + tol &&
+                    maximum(lon_c) >= Float64(lon_range[2]) - tol &&
+                    minimum(lat_c) <= Float64(lat_range[1]) + tol &&
+                    maximum(lat_c) >= Float64(lat_range[2]) - tol
+        if bounds_ok && res_ok
+            raw_any = Array(elev_ga.data)
+            any(ismissing, raw_any) && error("Bathymetry variable '$(elev_var)' contains missing values.")
+            raw = Float64.(raw_any)
+            elev = ndims(raw) == 1 ? reshape(raw, :, 1) : permutedims(raw, perm)
+            (elev, lon_c, lat_c)
+        else
+            bathy = Tethys.bathymetry_field(;
+                source = source,
+                lon_range = lon_range,
+                lat_range = lat_range,
+                tier = tier,
+                varname = varname,
+                output_path = output_path,
+                force = true,
+                kwargs...
+            )
+            (bathy.elevation, bathy.lon, bathy.lat)
+        end
     else
         bathy = Tethys.bathymetry_field(;
             source = source,

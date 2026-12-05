@@ -68,7 +68,7 @@ Oceananigans.Architectures.on_architecture(
     iy = round(Int, (y - m.y0) * m.inv_dy) + 1
     i = ix < 1 ? 1 : (ix > m.nx ? m.nx : ix)
     j = iy < 1 ? 1 : (iy > m.ny ? m.ny : iy)
-    @inbounds return m.weights[i, j]
+    @inbounds return Float64(m.weights[i, j])
 end
 
 function _build_tidal_mask(base_g, arch, mask_bay_of_fundy::Bool, projection)
@@ -82,10 +82,10 @@ function _build_tidal_mask(base_g, arch, mask_bay_of_fundy::Bool, projection)
     y0 = ys[1]
     inv_dy = ny > 1 ? 1.0 / (ys[2] - ys[1]) : 0.0
     planar_proj = projection !== nothing && is_planar(projection)
-    w_cpu = Matrix{Float64}(undef, nx, ny)
+    w_cpu = Matrix{Float32}(undef, nx, ny)
     for j in 1:ny, i in 1:nx
         lon, lat = planar_proj ? project_inverse(projection, xs[i], ys[j]) : (xs[i], ys[j])
-        w_cpu[i, j] = is_in_bay_of_fundy(lon, lat) ? 0.0 : 1.0
+        w_cpu[i, j] = is_in_bay_of_fundy(lon, lat) ? 0.0f0 : 1.0f0
     end
     w_arch = on_architecture(arch, w_cpu)
     return TidalMask(true, x0, inv_dx, nx, y0, inv_dy, ny, w_arch)
@@ -243,19 +243,33 @@ model's convention and the one the boundary interpolators use. A source callable
 `(lon, lat, z, t)` is called with `t = 0`: the boundary velocity is a climatology, and
 the tidal signal is supplied separately by the tidal forcing.
 """
+function _set_field_via_host_f32!(fld::Field, fn::Function, grid)
+    if !(architecture(grid) isa GPU)
+        set!(fld, fn)
+        return fld
+    end
+    base_g = grid isa ImmersedBoundaryGrid ? grid.underlying_grid : grid
+    cpu_g = on_architecture(CPU(), base_g)
+    LX, LY, LZ = Oceananigans.Fields.location(fld)
+    host_f = Field{LX, LY, LZ}(cpu_g, Float32)
+    set!(host_f, fn)
+    set!(fld, Array{Float32, 3}(interior(host_f)))
+    return fld
+end
+
 function _materialise_boundary_velocity(grid, source, face::Symbol; projection = nothing)
-    fld = face === :x ? XFaceField(grid) : YFaceField(grid)
+    fld = face === :x ? XFaceField(grid, Float32) : YFaceField(grid, Float32)
     geographic_query = projection !== nothing && is_planar(projection)
     if applicable(source, 0.0, 0.0, 0.0)
-        set!(fld, (x, y, z) -> begin
+        _set_field_via_host_f32!(fld, (x, y, z) -> begin
             lon, lat = geographic_query ? project_inverse(projection, x, y) : (x, y)
-            Float64(source(lon, lat, z))
-        end)
+            Float32(source(lon, lat, z))
+        end, grid)
     elseif applicable(source, 0.0, 0.0, 0.0, 0.0)
-        set!(fld, (x, y, z) -> begin
+        _set_field_via_host_f32!(fld, (x, y, z) -> begin
             lon, lat = geographic_query ? project_inverse(projection, x, y) : (x, y)
-            Float64(source(lon, lat, z, 0.0))
-        end)
+            Float32(source(lon, lat, z, 0.0))
+        end, grid)
     else
         error(
             "A boundary velocity must be callable as (lon, lat, z) or (lon, lat, z, t) " *
@@ -339,7 +353,7 @@ end
 
 function _update_obc_slices!(
     obc_slices::Vector{Tuple{Symbol, Any}},
-    blended::Array{Float64, 3}
+    blended::AbstractArray{<:Real, 3}
 )
     for (edge, dev_slice) in obc_slices
         host_slice = if edge === :west
@@ -388,11 +402,14 @@ function update_monthly_boundary_targets!(sim)
             (k != m0 && k != m1) && delete!(entry.cache, k)
         end
         a0 = entry.cache[m0]
+        T_fld = eltype(entry.field)
         blended = if alpha == 0.0
-            Float64.(a0)
+            T_fld === Float32 ? a0 : Array{T_fld, 3}(a0)
         else
             a1 = entry.cache[m1]
-            Float64.((1.0 - alpha) .* a0 .+ alpha .* a1)
+            w0 = Float32(1.0 - alpha)
+            w1 = Float32(alpha)
+            T_fld.(w0 .* a0 .+ w1 .* a1)
         end
         set!(entry.field, blended)
         isempty(entry.obc_slices) || _update_obc_slices!(entry.obc_slices, blended)
@@ -467,6 +484,10 @@ function _negate_surface_stress(x)
         return -x
     elseif x isa TimeSeriesSurfaceStress
         return TimeSeriesSurfaceStress(-Float64.(x.values), x.horizon, x.tstep)
+    elseif x isa SpatiotemporalSurfaceStress
+        return SpatiotemporalSurfaceStress(
+            -x.values, x.x0, x.inv_dx, x.nx, x.y0, x.inv_dy, x.ny, x.horizon, x.tstep
+        )
     elseif x isa Function
         return NegatedSurfaceStress(x)
     else
@@ -526,6 +547,10 @@ function build_hydrodynamic_model(
     coriolis = nothing,
     coriolis_latitude::Union{Nothing, Real} = nothing,
     projection = nothing,
+    penetrative_shortwave::Bool = false,
+    enable_sea_ice::Bool = false,
+    sst_damping_coefficient::Real = 0.0,
+    sss_restoring_timescale::Real = 0.0,
 )
     active_tracers = (enable_o2 && !(:O2 in tracers)) ? (tracers..., :O2) : tracers
 
@@ -541,29 +566,37 @@ function build_hydrodynamic_model(
 
     arch = architecture(grid)
     eff_heat_flux = on_architecture(arch, surface_heat_flux)
+    sea_ice_state = enable_sea_ice ? _init_sea_ice_state(grid; rho0 = reference_density) : nothing
+    h_ice_arr = isnothing(sea_ice_state) ? nothing : sea_ice_state.h_ice
+
+    # When penetrative shortwave radiation is enabled on a bulk heat flux, strip shortwave
+    # from the surface BC so it is deposited strictly through the interior Jerlov forcing.
+    use_pen_sw = penetrative_shortwave &&
+                 (eff_heat_flux isa Union{SpatiotemporalBulkHeatFlux, TimeSeriesBulkHeatFlux, HaneyRelaxedHeatFlux})
+    surf_heat_flux = use_pen_sw ? without_shortwave(eff_heat_flux) : eff_heat_flux
 
     # Conversion factor from W/m^2 to kinematic heat flux (m*K/s): Q / (rho0 * cp)
     rho0_cp = Float64(reference_density) * 3991.0
 
     # Surface heat flux boundary condition (Oceananigans top BCs omit z).
-    T_flux_bc = if eff_heat_flux isa BoundaryCondition
-        eff_heat_flux
-    elseif eff_heat_flux isa Function && applicable(eff_heat_flux, 0.0, 0.0, 0.0, 0.0)
+    T_flux_bc = if surf_heat_flux isa BoundaryCondition
+        surf_heat_flux
+    elseif surf_heat_flux isa Function && applicable(surf_heat_flux, 0.0, 0.0, 0.0, 0.0)
         FluxBoundaryCondition(
-            KinematicSurfaceHeatFlux(eff_heat_flux, rho0_cp),
+            KinematicSurfaceHeatFlux(surf_heat_flux, rho0_cp),
             field_dependencies = :T
         )
-    elseif eff_heat_flux isa Function && applicable(eff_heat_flux, 0.0, 0.0, 0.0, 0.0, 0.0)
+    elseif surf_heat_flux isa Function && applicable(surf_heat_flux, 0.0, 0.0, 0.0, 0.0, 0.0)
         FluxBoundaryCondition(
-            (x, y, t, T) -> -eff_heat_flux(x, y, 0.0, t, T) / rho0_cp,
+            (x, y, t, T) -> -surf_heat_flux(x, y, 0.0, t, T) / rho0_cp,
             field_dependencies = :T,
         )
-    elseif eff_heat_flux isa Function
-        FluxBoundaryCondition(KinematicSurfaceHeatFlux(eff_heat_flux, rho0_cp))
-    elseif eff_heat_flux isa AbstractMatrix
-        FluxBoundaryCondition(-eff_heat_flux ./ rho0_cp)
+    elseif surf_heat_flux isa Function
+        FluxBoundaryCondition(KinematicSurfaceHeatFlux(surf_heat_flux, rho0_cp))
+    elseif surf_heat_flux isa AbstractMatrix
+        FluxBoundaryCondition(-surf_heat_flux ./ rho0_cp)
     else
-        FluxBoundaryCondition(-Float64(eff_heat_flux) / rho0_cp)
+        FluxBoundaryCondition(-Float64(surf_heat_flux) / rho0_cp)
     end
 
     base_g = grid isa ImmersedBoundaryGrid ? grid.underlying_grid : grid
@@ -612,8 +645,26 @@ function build_hydrodynamic_model(
     eff_wind_x = on_architecture(arch, neg_wind_x)
     eff_wind_y = on_architecture(arch, neg_wind_y)
 
-    u_bc = eff_wind_x isa BoundaryCondition ? eff_wind_x : FluxBoundaryCondition(eff_wind_x)
-    v_bc = eff_wind_y isa BoundaryCondition ? eff_wind_y : FluxBoundaryCondition(eff_wind_y)
+    u_bc = if eff_wind_x isa BoundaryCondition
+        eff_wind_x
+    elseif !isnothing(h_ice_arr)
+        FluxBoundaryCondition(
+            IceAttenuatedStress(eff_wind_x, h_ice_arr, 0.5, 0.8);
+            discrete_form = true
+        )
+    else
+        FluxBoundaryCondition(eff_wind_x)
+    end
+    v_bc = if eff_wind_y isa BoundaryCondition
+        eff_wind_y
+    elseif !isnothing(h_ice_arr)
+        FluxBoundaryCondition(
+            IceAttenuatedStress(eff_wind_y, h_ice_arr, 0.5, 0.8);
+            discrete_form = true
+        )
+    else
+        FluxBoundaryCondition(eff_wind_y)
+    end
     T_bc = T_flux_bc
 
     # Bottom drag: quadratic seabed friction via Oceananigans `BulkDrag` on both flat bottom
@@ -752,11 +803,13 @@ function build_hydrodynamic_model(
         if use_open_bcs
             x_edges = Tuple(e for e in (:east, :west) if e in act_b_syms)
             y_edges = Tuple(e for e in (:north, :south) if e in act_b_syms)
+            vel_obc_tau = isnothing(tidal_forcing) ?
+                Float64(sponge_tau) : max(Float64(sponge_tau), 10800.0)
             u_obc_slices = _apply_lateral_obcs!(
-                bcs, :u, u_target, x_edges, Float64(sponge_tau), arch; is_velocity = true
+                bcs, :u, u_target, x_edges, vel_obc_tau, arch; is_velocity = true
             )
             v_obc_slices = _apply_lateral_obcs!(
-                bcs, :v, v_target, y_edges, Float64(sponge_tau), arch; is_velocity = true
+                bcs, :v, v_target, y_edges, vel_obc_tau, arch; is_velocity = true
             )
         else
             u_obc_slices = Tuple{Symbol, Any}[]
@@ -886,24 +939,19 @@ function build_hydrodynamic_model(
     # Closing any of these needs a source that supplies the missing quantity -- a reanalysis
     # with currents (GLORYS) for (1), a dated series rather than a climatology for (2). It
     # does not need more code here; the code is not the missing part.
+    target_T_field = nothing
+    target_S_field = nothing
     if !isnothing(boundary_tracers) && sponge_active
-        # The tracer sponge relaxes the boundary band toward observed temperature and
-        # salinity (WOA23 or GLORYS12V1).
-        #
-        # The target is materialised onto a `CenterField(grid)`. A closure over the
-        # interpolation object is not `isbits` and does not lower into a GPU kernel; a
-        # field is adapted to the device array (`CuDeviceArray` on GPU, `Array` on CPU) and
-        # indexed as `target[i, j, k]` by the tendency kernel, with no run-time
-        # interpolation in the kernel at all. `CenterField(grid)` has the same data layout
-        # -- size and offsets -- as the tracers it relaxes.
         planar_proj = projection !== nothing && is_planar(projection)
         tr_edges = Tuple(e for e in (:east, :west, :north, :south) if e in act_b_syms)
         for (nm, itp) in pairs(boundary_tracers)
-            target_field = CenterField(grid)
-            set!(target_field, (x, y, z) -> begin
+            target_field = CenterField(grid, Float32)
+            _set_field_via_host_f32!(target_field, (x, y, z) -> begin
                 lon, lat = planar_proj ? project_inverse(projection, x, y) : (x, y)
-                Float64(itp(lon, lat, z))
-            end)
+                Float32(itp(lon, lat, z))
+            end, grid)
+            nm === :T && (target_T_field = target_field)
+            nm === :S && (target_S_field = target_field)
             tr_slices = if use_open_bcs && nm in active_tracers
                 _apply_lateral_obcs!(
                     bcs, nm, target_field, tr_edges, Float64(sponge_tau), arch;
@@ -922,6 +970,86 @@ function build_hydrodynamic_model(
                 (nm => Relaxation(rate = relax_rate, mask = sponge_mask,
                                   target = target_field),)
             )
+        end
+    end
+
+    # Upgrade surface :T flux to discrete FieldHaneySurfaceFlux when either spatially varying
+    # SST restoring (toward monthly boundary target) or sea-ice thermal insulation is active.
+    use_field_haney = :T in active_tracers &&
+                      !(surf_heat_flux isa BoundaryCondition) &&
+                      surf_heat_flux isa Function &&
+                      applicable(surf_heat_flux, 0.0, 0.0, 0.0, 0.0) &&
+                      ((Float64(sst_damping_coefficient) > 0.0 && !isnothing(target_T_field)) ||
+                       !isnothing(h_ice_arr))
+    if use_field_haney
+        top_haney_bc = FluxBoundaryCondition(
+            FieldHaneySurfaceFlux(
+                surf_heat_flux,
+                target_T_field,
+                h_ice_arr,
+                Float64(sst_damping_coefficient),
+                rho0_cp,
+                0.5
+            );
+            discrete_form = true
+        )
+        old_T = get(bcs, :T, nothing)
+        if old_T isa FieldBoundaryConditions
+            bcs[:T] = FieldBoundaryConditions(;
+                west = old_T.west,
+                east = old_T.east,
+                south = old_T.south,
+                north = old_T.north,
+                bottom = old_T.bottom,
+                top = top_haney_bc,
+                immersed = old_T.immersed
+            )
+        else
+            bcs[:T] = FieldBoundaryConditions(; top = top_haney_bc)
+        end
+    end
+
+    # Install gentle surface salinity (SSS) restoring toward the monthly boundary target
+    # field when requested (proxies missing river runoff / P-E to preserve shelf halocline).
+    if :S in active_tracers && Float64(sss_restoring_timescale) > 0.0 && !isnothing(target_S_field)
+        v_piston = 10.0 / Float64(sss_restoring_timescale)
+        top_sss_bc = FluxBoundaryCondition(
+            FieldSalinityRestoringFlux(target_S_field, v_piston);
+            discrete_form = true
+        )
+        old_S = get(bcs, :S, nothing)
+        if old_S isa FieldBoundaryConditions
+            bcs[:S] = FieldBoundaryConditions(;
+                west = old_S.west,
+                east = old_S.east,
+                south = old_S.south,
+                north = old_S.north,
+                bottom = old_S.bottom,
+                top = top_sss_bc,
+                immersed = old_S.immersed
+            )
+        else
+            bcs[:S] = FieldBoundaryConditions(; top = top_sss_bc)
+        end
+    end
+
+    # Attach 2-band Jerlov penetrative shortwave heating to :T forcing when enabled
+    if use_pen_sw && :T in active_tracers
+        sw_forcing = Forcing(
+            PenetrativeShortwaveForcing(
+                eff_heat_flux;
+                h_ice = h_ice_arr,
+                rho0_cp = rho0_cp
+            );
+            discrete_form = true
+        )
+        if haskey(composed_forcing, :T)
+            composed_forcing = merge(
+                composed_forcing,
+                (T = MultipleForcings(_to_forcing_tuple(composed_forcing[:T])..., sw_forcing),)
+            )
+        else
+            composed_forcing = merge(composed_forcing, (T = sw_forcing,))
         end
     end
 
@@ -1033,6 +1161,10 @@ function build_hydrodynamic_model(
             grid, projection, monthly_entries, 0.0
         )
     end
+    if !isnothing(sea_ice_state)
+        _MODEL_SEA_ICE[model] = sea_ice_state
+    end
+    reclaim_gpu_memory!()
     return model
 end
 
@@ -1756,24 +1888,27 @@ function build_boundary_tracer_interpolators(T_path::AbstractString,
 
     # Land and sub-bottom mask repair.
     #
-    # Each water column is extrapolated from its nearest valid depths (downward from the
-    # deepest valid water sample below the seabed and upward from the shallowest valid sample
-    # above) so subsurface seabed levels retain deep-water properties rather than absorbing a
-    # column mean biased toward the warm surface layer. Fully masked columns use the domain
-    # valid mean.
+    # 1. Each wet water column is extrapolated vertically from its nearest valid depths
+    #    (downward from the deepest valid water sample below the seabed and upward from the
+    #    shallowest valid sample above) so deep shelf channels retain local shelf properties.
+    # 2. Fully masked land columns (e.g. coarse-grid coastal cells that overlap fine-grid
+    #    wet bathymetry) are filled per depth level by iterative 4-neighbor horizontal
+    #    inpainting from adjacent wet coastal columns rather than the domain-wide mean
+    #    (which is contaminated by warm offshore Gulf Stream / Slope Water).
     for V in (Tv, Sv)
         global_valid = filter(!isnan, V)
         isempty(global_valid) && error(
             "Boundary hydrography contains no valid values at all; the source file is empty " *
             "or entirely masked.")
         global_mean = sum(global_valid) / length(global_valid)
-        nz_v = size(V, 1)
-        for j in axes(V, 2), i in axes(V, 3)
+        nz_v, nj_v, ni_v = size(V)
+        land_mask = falses(nj_v, ni_v)
+        for j in 1:nj_v, i in 1:ni_v
             col = @view V[:, j, i]
             any(isnan, col) || continue
             first_v = findfirst(!isnan, col)
             if first_v === nothing
-                col .= global_mean
+                land_mask[j, i] = true
                 continue
             end
             for k in 1:(first_v - 1)
@@ -1785,6 +1920,48 @@ function build_boundary_tracer_interpolators(T_path::AbstractString,
                     col[k] = last_val
                 else
                     last_val = col[k]
+                end
+            end
+        end
+        if any(land_mask)
+            max_passes = max(nj_v, ni_v)
+            buf = Matrix{Float64}(undef, nj_v, ni_v)
+            for k in 1:nz_v
+                slice = @view V[k, :, :]
+                for _ in 1:max_passes
+                    changed_any = false
+                    @inbounds for i in 1:ni_v, j in 1:nj_v
+                        v = slice[j, i]
+                        if !isnan(v)
+                            buf[j, i] = v
+                            continue
+                        end
+                        s_sum = 0.0
+                        cnt = 0
+                        if j > 1 && !isnan(slice[j - 1, i])
+                            s_sum += slice[j - 1, i]; cnt += 1
+                        end
+                        if j < nj_v && !isnan(slice[j + 1, i])
+                            s_sum += slice[j + 1, i]; cnt += 1
+                        end
+                        if i > 1 && !isnan(slice[j, i - 1])
+                            s_sum += slice[j, i - 1]; cnt += 1
+                        end
+                        if i < ni_v && !isnan(slice[j, i + 1])
+                            s_sum += slice[j, i + 1]; cnt += 1
+                        end
+                        if cnt > 0
+                            buf[j, i] = s_sum / cnt
+                            changed_any = true
+                        else
+                            buf[j, i] = NaN
+                        end
+                    end
+                    slice .= buf
+                    changed_any || break
+                end
+                @inbounds for i in 1:ni_v, j in 1:nj_v
+                    isnan(slice[j, i]) && (slice[j, i] = global_mean)
                 end
             end
         end

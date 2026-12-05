@@ -365,6 +365,16 @@ function run_segments(opts::HydrodynamicOptions, requested::Vector{String})
     return (data = data_res, grid = grid_res, model = model_res, sim = sim_res, viz = viz_res)
 end
 
+"""
+    resolve_requested_segments(flags::AbstractDict) -> Vector{String}
+
+Expand CLI flags (`--all`, `--segment=...`) into the segment list passed to `run_segments`.
+`--all` expands to `["all"]` so `run_segments` runs `SEG_CHAIN` followed by `"viz"`.
+"""
+function resolve_requested_segments(flags::AbstractDict)::Vector{String}
+    return flags["all"] ? ["all"] : String.(flags["segments"])
+end
+
 function main(args::Vector{String})
     flags = parse_args(args)
     flags["help"] && return display_help()
@@ -405,10 +415,8 @@ function main(args::Vector{String})
         return nothing
     end
 
-    # --all runs the whole chain, data through the simulation. The segment functions are
-    # the package's own `src/driver.jl`, imported above; this script only decides how far
-    # down the chain to go and then dispatches.
-    requested = flags["all"] ? SEG_CHAIN : flags["segments"]
+    # --all runs the full chain, data through visualization (figures and animations).
+    requested = resolve_requested_segments(flags)
     if (flags["viz"] && isempty(requested)) || (requested == ["viz"])
         # Standalone `--viz` / `--segment=viz` draws figures from an existing store and cannot wipe it.
         if flags["overwrite"] || flags["blank_state"]
@@ -432,7 +440,7 @@ function main(args::Vector{String})
     end
 
     results = run_segments(opts, requested)
-    if flags["viz"] && !("viz" in requested)
+    if flags["viz"] && isnothing(results.viz)
         run_segment_viz(; opts = opts)
     end
     return nothing

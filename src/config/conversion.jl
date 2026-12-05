@@ -131,12 +131,30 @@ function configuration_to_options(config_dict::AbstractDict;
     else
         Bool(get_val("hydrodynamics", "bulk_heat_flux", true))
     end
+    penetrative_shortwave = if haskey(config_dict, "atmosphere") &&
+                               haskey(config_dict["atmosphere"], "penetrative_shortwave")
+        Bool(get_val("atmosphere", "penetrative_shortwave", false))
+    else
+        Bool(get_val("hydrodynamics", "penetrative_shortwave", false))
+    end
+    enable_sea_ice = if haskey(config_dict, "atmosphere") &&
+                        haskey(config_dict["atmosphere"], "enable_sea_ice")
+        Bool(get_val("atmosphere", "enable_sea_ice", false))
+    else
+        Bool(get_val("hydrodynamics", "enable_sea_ice", false))
+    end
     tidal_placement = Symbol(lowercase(strip(String(get_val("tides", "tidal_placement", "boundary")))))
     sst_damping = if haskey(config_dict, "atmosphere") &&
                      haskey(config_dict["atmosphere"], "sst_damping_coefficient")
         Float64(get_val("atmosphere", "sst_damping_coefficient", 0.0))
     else
         Float64(get_val("hydrodynamics", "sst_damping_coefficient", 0.0))
+    end
+    sss_restoring = if haskey(config_dict, "atmosphere") &&
+                       haskey(config_dict["atmosphere"], "sss_restoring_timescale")
+        Float64(get_val("atmosphere", "sss_restoring_timescale", 0.0))
+    else
+        Float64(get_val("hydrodynamics", "sss_restoring_timescale", 0.0))
     end
     sst_target_val = Float64(get_val("hydrodynamics", "sst_target", 12.0))
     spinup_hours_val = Float64(get_val("hydrodynamics", "spinup_hours", 720.0))
@@ -451,8 +469,11 @@ function configuration_to_options(config_dict::AbstractDict;
         target_cfl = tgt_cfl,
         surface_heat_flux = heat_flux,
         bulk_heat_flux = Bool(bulk_heat_flux),
+        penetrative_shortwave = Bool(penetrative_shortwave),
+        enable_sea_ice = Bool(enable_sea_ice),
         tidal_placement = tidal_placement,
         sst_damping_coefficient = sst_damping,
+        sss_restoring_timescale = sss_restoring,
         sst_target = sst_target_val,
         spinup_hours = spinup_hours_val,
         divergence_velocity_limit = div_vel_lim,
@@ -617,7 +638,10 @@ function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
         "atmosphere" => Dict{String, Any}(
             "source" => string(opts.atmospheric_source),
             "bulk_heat_flux" => opts.bulk_heat_flux,
-            "sst_damping_coefficient" => opts.sst_damping_coefficient
+            "penetrative_shortwave" => opts.penetrative_shortwave,
+            "enable_sea_ice" => opts.enable_sea_ice,
+            "sst_damping_coefficient" => opts.sst_damping_coefficient,
+            "sss_restoring_timescale" => opts.sss_restoring_timescale
         ),
         "boundaries" => Dict{String, Any}(
             "ocean_boundary_source" => string(opts.ocean_boundary_source),
@@ -860,6 +884,7 @@ function to_hydrodynamic_config(opts::HydrodynamicOptions; kwargs...)::Hydrodyna
          :bathy_smoothing_passes   => opts.bathy_smoothing_passes,
          :surface_heat_flux        => opts.surface_heat_flux,
          :sst_damping_coefficient  => opts.sst_damping_coefficient,
+         :sss_restoring_timescale  => opts.sss_restoring_timescale,
          :sst_target               => opts.sst_target,
          :boundary_method          => opts.boundary_method,
          :active_boundaries        => opts.active_boundaries,
@@ -924,6 +949,7 @@ function to_hydrodynamic_config(opts::HydrodynamicOptions; kwargs...)::Hydrodyna
         Int(d[:bathy_smoothing_passes]),
         Float64(d[:surface_heat_flux]),
         Float64(d[:sst_damping_coefficient]),
+        Float64(d[:sss_restoring_timescale]),
         Float64(d[:sst_target]),
         Symbol(d[:boundary_method]),
         collect(Symbol, d[:active_boundaries]),

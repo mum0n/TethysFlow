@@ -270,6 +270,71 @@ expression would protect friction the model does not have.
 # References
 - Canuto, C., et al. (2007). *Spectral Methods*. Springer-Verlag.
 """
+function _seabed_bearing_layers(grid, base_g)::Union{Nothing, BitVector}
+    nz = base_g.Nz
+    nz >= 1 || return nothing
+    if !(grid isa ImmersedBoundaryGrid)
+        mask = falses(nz)
+        mask[1] = true
+        return mask
+    end
+    ib = grid.immersed_boundary
+    if !hasproperty(ib, :bottom_height) || isnothing(ib.bottom_height)
+        return nothing
+    end
+    bh_host = to_cpu_offset_array(ib.bottom_height)
+    zc = if hasproperty(base_g, :z) && hasproperty(base_g.z, :cᵃᵃᶜ) &&
+            base_g.z.cᵃᵃᶜ isa AbstractArray
+        collect(Float64, _interior_1d(to_cpu_offset_array(base_g.z.cᵃᵃᶜ), base_g))
+    else
+        z0 = -abs(Float64(base_g.Lz))
+        dz = abs(Float64(base_g.Lz)) / nz
+        [z0 + (k - 0.5) * dz for k in 1:nz]
+    end
+    length(zc) == nz || return nothing
+    mask = falses(nz)
+    @inbounds for j in 1:base_g.Ny, i in 1:base_g.Nx
+        b = Float64(bh_host[i, j, 1])
+        (isfinite(b) && b < 0.0) || continue
+        for k in 1:nz
+            if zc[k] > b
+                mask[k] = true
+                break
+            end
+        end
+    end
+    any(mask) || (mask[1] = true)
+    return mask
+end
+
+"""
+    _barotropic_wave_cfl(c_wave, Δt, substepping, dx, dy) -> Float64
+
+Compute the 2D barotropic gravity-wave substep Courant number for a split-explicit free
+surface using the substepper's actual `fractional_step_size` (rather than the reciprocal
+of `length(averaging_weights)`) and the 2D diagonal spacing `hypot(1/dx, 1/dy)`.
+"""
+function _barotropic_wave_cfl(
+    c_wave::Real,
+    Δt::Real,
+    substepping,
+    dx::Real,
+    dy::Union{Nothing, Real} = nothing
+)::Float64
+    frac_dt = if hasproperty(substepping, :fractional_step_size) &&
+                 isfinite(Float64(substepping.fractional_step_size)) &&
+                 Float64(substepping.fractional_step_size) > 0.0
+        Float64(substepping.fractional_step_size)
+    else
+        1.0 / max(1, length(substepping.averaging_weights))
+    end
+    inv_dx_2d = hypot(
+        1.0 / max(1.0, Float64(dx)),
+        isnothing(dy) ? 0.0 : 1.0 / max(1.0, Float64(dy))
+    )
+    return Float64(c_wave) * (Float64(Δt) * frac_dt) * inv_dx_2d
+end
+
 function compute_advective_cfl(
     model,
     Δt::Real;
@@ -277,7 +342,8 @@ function compute_advective_cfl(
     dx_approx::Union{Nothing, Real} = nothing,
     dy_approx::Union{Nothing, Real} = nothing,
     dz_approx::Union{Nothing, Real} = nothing,
-    dz_vec::Union{Nothing, AbstractVector{<:Real}} = nothing
+    dz_vec::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    seabed_k_mask::Union{Nothing, BitVector} = nothing
 )
     cfl, _, _ = _compute_advective_cfl_with_uv(
         model, Δt;
@@ -285,7 +351,8 @@ function compute_advective_cfl(
         dx_approx = dx_approx,
         dy_approx = dy_approx,
         dz_approx = dz_approx,
-        dz_vec = dz_vec
+        dz_vec = dz_vec,
+        seabed_k_mask = seabed_k_mask
     )
     return cfl
 end
@@ -297,84 +364,69 @@ function _compute_advective_cfl_with_uv(
     dx_approx::Union{Nothing, Real} = nothing,
     dy_approx::Union{Nothing, Real} = nothing,
     dz_approx::Union{Nothing, Real} = nothing,
-    dz_vec::Union{Nothing, AbstractVector{<:Real}} = nothing
+    dz_vec::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    seabed_k_mask::Union{Nothing, BitVector} = nothing
 )
-    u_max = maximum(abs, interior(model.velocities.u))
-    v_max = maximum(abs, interior(model.velocities.v))
+    u_layer_max = collect(Float64, vec(maximum(abs, interior(model.velocities.u); dims = (1, 2))))
+    v_layer_max = collect(Float64, vec(maximum(abs, interior(model.velocities.v); dims = (1, 2))))
+    u_max = isempty(u_layer_max) ? 0.0 : maximum(u_layer_max)
+    v_max = isempty(v_layer_max) ? 0.0 : maximum(v_layer_max)
     w_int = interior(model.velocities.w)
     # Single horizontal reduction across all vertical faces (avoids 2*Nz host-synchronizing
     # 2D GPU reduction kernels and returns both w_max and per-face maxima).
     w_face_max = collect(Float64, vec(maximum(abs, w_int; dims = (1, 2))))
     w_max = isempty(w_face_max) ? 0.0 : maximum(w_face_max)
 
-    # Estimate horizontal grid spacing (in meters).
-    #
-    # The metrics are not all the same shape, and the difference is not cosmetic. On a
-    # latitude-longitude grid the zonal metric varies with LATITUDE -- a cell is narrower
-    # towards the pole -- so it is stored as a vector over y, 52 elements wide on a 32x38
-    # grid with halos (7, 7, 5), while the meridional metric is a single number for the
-    # whole grid. The old code indexed the zonal metric as though it were a field over the
-    # domain, `metric[1:Nx, 1:Ny]`, which is a BoundsError on exactly that vector: the run
-    # died at iteration 0, before a single time step, with an error that named neither the
-    # grid nor the metric it came from.
     base_g = model.grid isa ImmersedBoundaryGrid ? model.grid.underlying_grid : model.grid
     dx_val = isnothing(dx_approx) ? _horizontal_spacing(base_g, :x) : Float64(dx_approx)
     dy_val = isnothing(dy_approx) ? _horizontal_spacing(base_g, :y) : Float64(dy_approx)
-    # Smallest vertical cell, NOT Lz/Nz: see `min_vertical_spacing`. This single line is the
-    # difference between a stable surface layer and a diverging one on a stretched grid.
     dz_val = isnothing(dz_approx) ? min_vertical_spacing(base_g) : Float64(dz_approx)
 
     cfl_x = (u_max * Δt) / max(1.0, dx_val)
     cfl_y = (v_max * Δt) / max(1.0, dy_val)
 
-    # Layer-resolved vertical Courant number:
-    # On a vertically stretched grid, Δz varies by orders of magnitude (e.g. 10 m at the
-    # surface to 3000 m in the abyss). Pairing a deep-ocean vertical velocity peak with the
-    # surface layer thickness artificially inflates CFL_z by up to 300x. The physical
-    # stability criterion requires evaluating |w_k| against the local layer thickness Δz_k:
-    # CFL_z = max_k (max_{i,j}(|w_{i,j,k}|, |w_{i,j,k+1}|) * Δt / Δz_k).
     nz = base_g.Nz
+    resolved_dz = if !isnothing(dz_vec) && length(dz_vec) >= nz
+        dz_vec
+    elseif hasproperty(base_g, :z) && hasproperty(base_g.z, :Δᵃᵃᶜ) &&
+           base_g.z.Δᵃᵃᶜ isa AbstractArray
+        _interior_1d(to_cpu_offset_array(base_g.z.Δᵃᵃᶜ), base_g)
+    else
+        nothing
+    end
+
     cfl_z = 0.0
-    if !isnothing(dz_vec) && length(dz_vec) >= nz && length(w_face_max) >= nz + 1
+    if !isnothing(resolved_dz) && length(w_face_max) >= nz + 1
         @inbounds for k in 1:nz
-            dz_k = Float64(dz_vec[k])
+            dz_k = Float64(resolved_dz[k])
             w_k = max(w_face_max[k], w_face_max[k + 1])
             cfl_z = max(cfl_z, (w_k * Δt) / max(1.0, dz_k))
         end
-    elseif hasproperty(base_g, :z) && hasproperty(base_g.z, :Δᵃᵃᶜ)
-        dz_raw = base_g.z.Δᵃᵃᶜ
-        if dz_raw isa Real
-            dz_k = Float64(dz_raw)
-            cfl_z = (w_max * Δt) / max(1.0, dz_k)
-        elseif dz_raw isa AbstractArray
-            # The cell thicknesses are the metric's INTERIOR: the halo holds extrapolated
-            # values, and on a stretched grid they are the thicknesses of layers that are
-            # not there. Reading them would pair the surface layer's velocity with a
-            # thickness from the other end of the column.
-            dz_v = _interior_1d(to_cpu_offset_array(dz_raw), base_g)
-            @inbounds for k in 1:nz
-                dz_k = Float64(dz_v[k])
-                w_k = max(w_face_max[k], w_face_max[k + 1])
-                cfl_z = max(cfl_z, (w_k * Δt) / max(1.0, dz_k))
-            end
-        else
-            cfl_z = (w_max * Δt) / max(1.0, dz_val)
-        end
+    elseif hasproperty(base_g, :z) && hasproperty(base_g.z, :Δᵃᵃᶜ) && base_g.z.Δᵃᵃᶜ isa Real
+        cfl_z = (w_max * Δt) / max(1.0, Float64(base_g.z.Δᵃᵃᶜ))
     else
         cfl_z = (w_max * Δt) / max(1.0, dz_val)
     end
 
     cfl_adv = max(cfl_x, cfl_y, cfl_z)
 
-    # Frictional / quadratic drag Courant number.
-    #
-    # This mirrors the model's `BulkDrag` bottom boundary condition, whose drag rate is
-    # `cd_drag * |u_h|`. The model has no linear bottom drag, so there is no linear term
-    # here either: a coefficient for friction the model does not have is a protection
-    # that is not protecting anything.
-    speed_h = sqrt(u_max^2 + v_max^2)
-    dz_bot = Float64(dz_val)
-    cfl_drag = cd_drag * speed_h * Δt / max(1.0, dz_bot)
+    # Layer-resolved seabed quadratic drag Courant number: evaluate BulkDrag only on vertical
+    # levels that actually contain seabed faces, pairing each level's peak horizontal speed
+    # with its own thickness Δz_k rather than pairing surface jets with surface Δz_min.
+    eff_mask = isnothing(seabed_k_mask) ? _seabed_bearing_layers(model.grid, base_g) : seabed_k_mask
+    cfl_drag = 0.0
+    if !isnothing(resolved_dz) && length(u_layer_max) >= nz && length(v_layer_max) >= nz
+        @inbounds for k in 1:nz
+            (!isnothing(eff_mask) && length(eff_mask) >= nz && !eff_mask[k]) && continue
+            dz_k = Float64(resolved_dz[k])
+            sp_k = hypot(u_layer_max[k], v_layer_max[k])
+            cfl_drag = max(cfl_drag, cd_drag * sp_k * Δt / max(1.0, dz_k))
+        end
+    else
+        dz_bot = (!isnothing(resolved_dz) && length(resolved_dz) >= 1) ?
+            Float64(resolved_dz[1]) : Float64(dz_val)
+        cfl_drag = cd_drag * hypot(u_max, v_max) * Δt / max(1.0, dz_bot)
+    end
 
     return (Float64(max(cfl_adv, 0.5 * cfl_drag)), Float64(u_max), Float64(v_max))
 end
@@ -1518,6 +1570,7 @@ function setup_hydrodynamic_simulation(
     catch
         nothing
     end
+    seabed_k_mask_cached = try _seabed_bearing_layers(model.grid, base_g_cached) catch; nothing end
     c_wave_cached = try
         z_faces_max = if hasproperty(base_g_cached, :z) && hasproperty(base_g_cached.z, :cᵃᵃᶠ)
             zc = _interior_1d(to_cpu_offset_array(base_g_cached.z.cᵃᵃᶠ), base_g_cached)
@@ -1578,20 +1631,15 @@ function setup_hydrodynamic_simulation(
         catch
             nothing
         end
-        cfl_val = if !isnothing(metrics)
-            speed_h = sqrt(u_max^2 + v_max^2)
-            cfl_drag = cd_drag * speed_h * s.Δt / max(1.0, metrics.dz_m)
-            max(metrics.cflx, metrics.cfly, metrics.cflz, 0.5 * cfl_drag)
-        else
-            compute_advective_cfl(
-                s.model, s.Δt;
-                cd_drag = cd_drag,
-                dx_approx = dx_cached,
-                dy_approx = dy_cached,
-                dz_approx = dz_cached,
-                dz_vec = dz_vec_cached
-            )
-        end
+        cfl_val = compute_advective_cfl(
+            s.model, s.Δt;
+            cd_drag = cd_drag,
+            dx_approx = dx_cached,
+            dy_approx = dy_cached,
+            dz_approx = dz_cached,
+            dz_vec = dz_vec_cached,
+            seabed_k_mask = seabed_k_mask_cached
+        )
         # Free-surface excursion, in metres. A barotropic acceleration shows up here first:
         # if eta grows without bound the barotropic velocity follows, and the divergence
         # watchdog (which only inspects u and v) reports the consequence, not the cause.
@@ -1652,7 +1700,8 @@ function setup_hydrodynamic_simulation(
                 dx_approx = dx_cached,
                 dy_approx = dy_cached,
                 dz_approx = dz_cached,
-                dz_vec = dz_vec_cached
+                dz_vec = dz_vec_cached,
+                seabed_k_mask = seabed_k_mask_cached
             )
             last_uv_cache[] = (u_max_cfl, v_max_cfl, iteration(s))
             isfinite(cfl) || error(
@@ -1678,27 +1727,27 @@ function setup_hydrodynamic_simulation(
                 s.Δt = max(dt_min, min(dt_max, 2.0 * s.Δt))
             end
 
-            # Barotropic wave CFL guard: split-explicit free surface subcycles the
-            # barotropic mode at Δt / substeps, bounded by the finer horizontal spacing.
+            # Barotropic wave CFL guard: split-explicit free surface integrates each
+            # barotropic substep at Δτ = fractional_step_size * Δt across 2D (Δx, Δy).
             if !isnothing(c_wave_cached) && !isnothing(dx_cached) &&
                c_wave_cached > 0.0 &&
                s.model.free_surface isa
                Oceananigans.Models.HydrostaticFreeSurfaceModels.SplitExplicitFreeSurface
-                substeps = max(1, length(s.model.free_surface.substepping.averaging_weights))
-                dx_wave = min(
-                    max(1.0, dx_cached),
-                    isnothing(dy_cached) ? Inf : max(1.0, dy_cached)
+                substepping = s.model.free_surface.substepping
+                cfl_wave = _barotropic_wave_cfl(
+                    c_wave_cached, s.Δt, substepping, dx_cached, dy_cached
                 )
-                cfl_wave = c_wave_cached * (s.Δt / substeps) / dx_wave
                 if cfl_wave > Float64(target_wave_cfl)
-                    cfl_wave_min = c_wave_cached * (dt_min / substeps) / dx_wave
+                    cfl_wave_min = _barotropic_wave_cfl(
+                        c_wave_cached, dt_min, substepping, dx_cached, dy_cached
+                    )
                     if cfl_wave_min > 0.9
                         error(
                             "Barotropic gravity-wave CFL violated at min_Δt=$(dt_min) s " *
                             "(CFL_wave=$(round(cfl_wave_min, sigdigits = 4)))."
                         )
                     end
-                    wave_dt = Float64(target_wave_cfl) * substeps * dx_wave / c_wave_cached
+                    wave_dt = s.Δt * (Float64(target_wave_cfl) / cfl_wave)
                     s.Δt = max(dt_min, min(s.Δt, wave_dt))
                 end
             end
@@ -1861,6 +1910,21 @@ function setup_hydrodynamic_simulation(
         )
     end
 
+    if haskey(_MODEL_SEA_ICE, model)
+        sim.callbacks[:sea_ice_updater] = Oceananigans.Callback(
+            update_sea_ice!,
+            TimeInterval(3600.0)
+        )
+    end
+
+    if haskey(_MODEL_OBS_UPDATERS, model)
+        update_observation_nudging!(sim)
+        sim.callbacks[:observation_nudging_updater] = Oceananigans.Callback(
+            update_observation_nudging!,
+            TimeInterval(86400.0)
+        )
+    end
+
     return sim
 end
 
@@ -1968,6 +2032,7 @@ function run_hydrodynamic_simulation!(
         iteration(simulation)
     end
 
+    reclaim_gpu_memory!()
     start_wall_time = time()
     try
         run!(simulation; pickup = actual_pickup, checkpoint_at_end = checkpoint_at_end)

@@ -516,6 +516,18 @@ function _build_store_dataset(store::AbstractString, ax, names::Vector{String}, 
         attrs["grid_units"] = "degrees"
         attrs["source_grid_type"] = "planar_rectilinear"
         attrs["reprojected_to"] = "EPSG:4326"
+        src_proj = reprojection_grid.projection
+        if hasproperty(src_proj, :rotation_deg)
+            attrs["rotation_deg"] = Float64(src_proj.rotation_deg)
+        elseif hasproperty(src_proj, :angle_deg)
+            attrs["rotation_deg"] = Float64(src_proj.angle_deg)
+        end
+        try
+            lc, pc = Tethys.project_inverse(src_proj, 0.0, 0.0)
+            attrs["lon_center"] = Float64(lc)
+            attrs["lat_center"] = Float64(pc)
+        catch
+        end
     end
 
     Tethys.create_zarr_template(String(store);
@@ -697,8 +709,9 @@ function (cb::TethysOutputCallback)(sim::Oceananigans.Simulation)
         end
         return arr
     end
-    raw_seabed = cb.reprojection_grid === nothing ?
-        seabed_from_model(model; reprojection_grid = nothing, raw_ax = raw_ax) : nothing
+    # Always mask solid-seabed cells on the native computational grid BEFORE geographic
+    # reprojection so bilinear interpolation never blends immersed 0.0 values into bottom water.
+    raw_seabed = seabed_from_model(model; reprojection_grid = nothing, raw_ax = raw_ax)
     sample_centred = name -> begin
         f = _model_field(model, name)
         # `u` is on x-faces, `v` on y-faces, `w` on z-faces: Oceananigans' own staggering. They

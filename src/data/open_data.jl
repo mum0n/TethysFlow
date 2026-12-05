@@ -189,6 +189,78 @@ end
 @inline (s::TimeSeriesSurfaceStress)(x, y, z, t) = s(x, y, t)
 
 """
+    SpatiotemporalSurfaceStress{A}
+
+GPU-adaptable 2D+time kinematic surface wind stress evaluator `(x, y, t) -> Float64`
+defined on a regular model-coordinate lattice `(x0, inv_dx, nx, y0, inv_dy, ny)`.
+"""
+struct SpatiotemporalSurfaceStress{A <: AbstractArray{<:Real, 3}} <: Function
+    values::A
+    x0::Float64
+    inv_dx::Float64
+    nx::Int
+    y0::Float64
+    inv_dy::Float64
+    ny::Int
+    horizon::Float64
+    tstep::Float64
+end
+
+Oceananigans.Architectures.on_architecture(
+    to::Oceananigans.Architectures.AbstractArchitecture,
+    s::SpatiotemporalSurfaceStress
+) = SpatiotemporalSurfaceStress(
+    Oceananigans.Architectures.on_architecture(to, s.values),
+    s.x0, s.inv_dx, s.nx, s.y0, s.inv_dy, s.ny, s.horizon, s.tstep
+)
+
+Adapt.adapt_structure(to, s::SpatiotemporalSurfaceStress) =
+    SpatiotemporalSurfaceStress(
+        Adapt.adapt(to, s.values),
+        s.x0, s.inv_dx, s.nx, s.y0, s.inv_dy, s.ny, s.horizon, s.tstep
+    )
+
+@inline function _bilinear_grid_sample(
+    arr::AbstractArray{<:Real, 3},
+    x::Real, y::Real, k::Int,
+    x0::Float64, inv_dx::Float64, nx::Int,
+    y0::Float64, inv_dy::Float64, ny::Int
+)::Float64
+    fx = clamp((Float64(x) - x0) * inv_dx, 0.0, Float64(nx - 1))
+    fy = clamp((Float64(y) - y0) * inv_dy, 0.0, Float64(ny - 1))
+    i0 = min(nx - 1, max(1, unsafe_trunc(Int, floor(fx)) + 1))
+    j0 = min(ny - 1, max(1, unsafe_trunc(Int, floor(fy)) + 1))
+    tx = fx - Float64(i0 - 1)
+    ty = fy - Float64(j0 - 1)
+    i1 = nx > 1 ? i0 + 1 : 1
+    j1 = ny > 1 ? j0 + 1 : 1
+    @inbounds begin
+        v00 = Float64(arr[i0, j0, k])
+        v10 = Float64(arr[i1, j0, k])
+        v01 = Float64(arr[i0, j1, k])
+        v11 = Float64(arr[i1, j1, k])
+    end
+    c0 = v00 + tx * (v10 - v00)
+    c1 = v01 + tx * (v11 - v01)
+    return c0 + ty * (c1 - c0)
+end
+
+@inline function (s::SpatiotemporalSurfaceStress)(x, y, t)
+    nt = size(s.values, 3)
+    k_idx = if s.horizon <= 0.0 || nt <= 1
+        1
+    else
+        k = unsafe_trunc(Int, floor(mod(Float64(t), s.horizon) / s.tstep)) + 1
+        k > nt ? 1 : (k < 1 ? 1 : k)
+    end
+    return _bilinear_grid_sample(
+        s.values, x, y, k_idx, s.x0, s.inv_dx, s.nx, s.y0, s.inv_dy, s.ny
+    )
+end
+
+@inline (s::SpatiotemporalSurfaceStress)(x, y, z, t) = s(x, y, t)
+
+"""
     read_wind_stress(filepath::AbstractString) -> NamedTuple
 
 Read kinematic surface stress from a wind file via streaming chunks to prevent memory blowup.
@@ -310,9 +382,11 @@ struct TimeSeriesBulkHeatFlux{V <: AbstractVector{<:Real}} <: Function
     horizon::Float64
     tstep::Float64
     albedo::Float64
+    include_shortwave::Bool
     function TimeSeriesBulkHeatFlux(
         ta::V, ps::V, rh::V, cc::V, sw::V, tau_mag::V,
-        horizon::Float64, tstep::Float64, albedo::Float64
+        horizon::Float64, tstep::Float64, albedo::Float64,
+        include_shortwave::Bool = true
     ) where {V <: AbstractVector{<:Real}}
         n = length(ta)
         n > 0 || throw(ArgumentError("TimeSeriesBulkHeatFlux vectors must not be empty."))
@@ -325,7 +399,7 @@ struct TimeSeriesBulkHeatFlux{V <: AbstractVector{<:Real}} <: Function
             all(c -> 0.0 <= c <= 100.0, cc) ||
                 throw(ArgumentError("TimeSeriesBulkHeatFlux cloud fraction cc must be in [0, 100] percent."))
         end
-        new{V}(ta, ps, rh, cc, sw, tau_mag, horizon, tstep, albedo)
+        new{V}(ta, ps, rh, cc, sw, tau_mag, horizon, tstep, albedo, include_shortwave)
     end
 end
 
@@ -339,7 +413,7 @@ Oceananigans.Architectures.on_architecture(
     Oceananigans.Architectures.on_architecture(to, s.cc),
     Oceananigans.Architectures.on_architecture(to, s.sw),
     Oceananigans.Architectures.on_architecture(to, s.tau_mag),
-    s.horizon, s.tstep, s.albedo
+    s.horizon, s.tstep, s.albedo, s.include_shortwave
 )
 
 Adapt.adapt_structure(to, s::TimeSeriesBulkHeatFlux) =
@@ -350,7 +424,7 @@ Adapt.adapt_structure(to, s::TimeSeriesBulkHeatFlux) =
         Adapt.adapt(to, s.cc),
         Adapt.adapt(to, s.sw),
         Adapt.adapt(to, s.tau_mag),
-        s.horizon, s.tstep, s.albedo
+        s.horizon, s.tstep, s.albedo, s.include_shortwave
     )
 
 @inline function _wind_speed_from_stress_inline(tau::Real)
@@ -409,10 +483,13 @@ end
     q_a = 0.622 * e_a / (p_s - 0.378 * e_a)
 
     U = _wind_speed_from_stress_inline(tau)
-    sw_net = (1.0 - s.albedo) * (1.0 - 0.65 * c_f * c_f) * sw_d
+    # ERA5 / Open-Meteo `sw_down` is already all-sky surface downwelling shortwave flux
+    # (cloud optical attenuation is already included); apply sea-surface albedo only.
+    sw_net = s.include_shortwave ? (1.0 - s.albedo) * sw_d : 0.0
     e_hpa = e_a / 100.0
     lw_clear = sigma * T_surf_K^4 * (0.39 - 0.05 * sqrt(e_hpa))
-    lw_cloud = 1.0 - 0.8 * c_f * c_f
+    # Linear mid-latitude North Atlantic cloud factor (Clark et al. 1974 / Josey et al. 1997)
+    lw_cloud = 1.0 - 0.6 * c_f
     lw_grad = 4.0 * sigma * T_surf_K^3 * (T_surf_K - Ta)
     lw_net = lw_clear * lw_cloud + lw_grad
     sens = rho_a * cp_a * Cd * U * (T_surf_K - Ta)
@@ -422,6 +499,207 @@ end
 end
 
 @inline (s::TimeSeriesBulkHeatFlux)(x, y, z, t, T_surf) = s(x, y, t, T_surf)
+
+@inline function shortwave_net(s::TimeSeriesBulkHeatFlux, x, y, t)
+    N = length(s.sw)
+    k = if s.horizon <= 0.0 || N <= 1
+        1
+    else
+        k_calc = Int(floor(mod(Float64(t), s.horizon) / s.tstep)) + 1
+        k_calc > N ? 1 : (k_calc < 1 ? 1 : k_calc)
+    end
+    return (1.0 - s.albedo) * Float64(@inbounds s.sw[k])
+end
+
+function without_shortwave(s::TimeSeriesBulkHeatFlux)
+    return TimeSeriesBulkHeatFlux(
+        s.ta, s.ps, s.rh, s.cc, s.sw, s.tau_mag,
+        s.horizon, s.tstep, s.albedo, false
+    )
+end
+
+"""
+    SpatiotemporalBulkHeatFlux{A}
+
+GPU-adaptable 2D+time surface net heat flux evaluator `(x, y, t, T_surf) -> Float64`
+resolving spatial air-temperature, pressure, humidity, cloud, radiation, and wind-speed
+gradients across regional shelf domains. Packs the six atmospheric fields into a single
+4D `(6, nx, ny, nt)` array so kernel parameter footprint and cache locality stay compact.
+"""
+struct SpatiotemporalBulkHeatFlux{A <: AbstractArray{<:Real, 4}} <: Function
+    fields::A
+    x0::Float64
+    inv_dx::Float64
+    nx::Int
+    y0::Float64
+    inv_dy::Float64
+    ny::Int
+    horizon::Float64
+    tstep::Float64
+    albedo::Float64
+    include_shortwave::Bool
+end
+
+SpatiotemporalBulkHeatFlux(
+    fields::A, x0::Float64, inv_dx::Float64, nx::Int,
+    y0::Float64, inv_dy::Float64, ny::Int,
+    horizon::Float64, tstep::Float64, albedo::Float64
+) where {A <: AbstractArray{<:Real, 4}} = SpatiotemporalBulkHeatFlux{A}(
+    fields, x0, inv_dx, nx, y0, inv_dy, ny, horizon, tstep, albedo, true
+)
+
+function SpatiotemporalBulkHeatFlux(
+    ta::AbstractArray{<:Real, 3},
+    ps::AbstractArray{<:Real, 3},
+    rh::AbstractArray{<:Real, 3},
+    cc::AbstractArray{<:Real, 3},
+    sw::AbstractArray{<:Real, 3},
+    tau_mag::AbstractArray{<:Real, 3},
+    x0::Float64,
+    inv_dx::Float64,
+    nx::Int,
+    y0::Float64,
+    inv_dy::Float64,
+    ny::Int,
+    horizon::Float64,
+    tstep::Float64,
+    albedo::Float64,
+    include_shortwave::Bool = true
+)
+    sz = size(ta)
+    (size(ps) == sz && size(rh) == sz && size(cc) == sz &&
+     size(sw) == sz && size(tau_mag) == sz) || throw(DimensionMismatch(
+        "All SpatiotemporalBulkHeatFlux 3D fields must share dimensions $(sz)."
+    ))
+    packed = Array{Float32, 4}(undef, 6, sz[1], sz[2], sz[3])
+    @inbounds for k in 1:sz[3], j in 1:sz[2], i in 1:sz[1]
+        packed[1, i, j, k] = Float32(ta[i, j, k])
+        packed[2, i, j, k] = Float32(ps[i, j, k])
+        packed[3, i, j, k] = Float32(rh[i, j, k])
+        packed[4, i, j, k] = Float32(cc[i, j, k])
+        packed[5, i, j, k] = Float32(sw[i, j, k])
+        packed[6, i, j, k] = Float32(tau_mag[i, j, k])
+    end
+    return SpatiotemporalBulkHeatFlux(
+        packed, x0, inv_dx, nx, y0, inv_dy, ny, horizon, tstep, albedo, include_shortwave
+    )
+end
+
+Oceananigans.Architectures.on_architecture(
+    to::Oceananigans.Architectures.AbstractArchitecture,
+    s::SpatiotemporalBulkHeatFlux
+) = SpatiotemporalBulkHeatFlux(
+    Oceananigans.Architectures.on_architecture(to, s.fields),
+    s.x0, s.inv_dx, s.nx, s.y0, s.inv_dy, s.ny,
+    s.horizon, s.tstep, s.albedo, s.include_shortwave
+)
+
+Adapt.adapt_structure(to, s::SpatiotemporalBulkHeatFlux) =
+    SpatiotemporalBulkHeatFlux(
+        Adapt.adapt(to, s.fields),
+        s.x0, s.inv_dx, s.nx, s.y0, s.inv_dy, s.ny,
+        s.horizon, s.tstep, s.albedo, s.include_shortwave
+    )
+
+@inline function _bilinear_packed6_sample(
+    arr::AbstractArray{<:Real, 4},
+    c::Int,
+    i0::Int, i1::Int, tx::Float64,
+    j0::Int, j1::Int, ty::Float64,
+    k::Int
+)::Float64
+    @inbounds begin
+        v00 = Float64(arr[c, i0, j0, k])
+        v10 = Float64(arr[c, i1, j0, k])
+        v01 = Float64(arr[c, i0, j1, k])
+        v11 = Float64(arr[c, i1, j1, k])
+    end
+    c0 = v00 + tx * (v10 - v00)
+    c1 = v01 + tx * (v11 - v01)
+    return c0 + ty * (c1 - c0)
+end
+
+@inline function (s::SpatiotemporalBulkHeatFlux)(x, y, t, T_surf)
+    nt = size(s.fields, 4)
+    k = if s.horizon <= 0.0 || nt <= 1
+        1
+    else
+        k_calc = unsafe_trunc(Int, floor(mod(Float64(t), s.horizon) / s.tstep)) + 1
+        k_calc > nt ? 1 : (k_calc < 1 ? 1 : k_calc)
+    end
+
+    fx = clamp((Float64(x) - s.x0) * s.inv_dx, 0.0, Float64(s.nx - 1))
+    fy = clamp((Float64(y) - s.y0) * s.inv_dy, 0.0, Float64(s.ny - 1))
+    i0 = min(s.nx - 1, max(1, unsafe_trunc(Int, floor(fx)) + 1))
+    j0 = min(s.ny - 1, max(1, unsafe_trunc(Int, floor(fy)) + 1))
+    tx = fx - Float64(i0 - 1)
+    ty = fy - Float64(j0 - 1)
+    i1 = s.nx > 1 ? i0 + 1 : 1
+    j1 = s.ny > 1 ? j0 + 1 : 1
+
+    Ta   = _bilinear_packed6_sample(s.fields, 1, i0, i1, tx, j0, j1, ty, k)
+    p_s  = _bilinear_packed6_sample(s.fields, 2, i0, i1, tx, j0, j1, ty, k)
+    r_h  = _bilinear_packed6_sample(s.fields, 3, i0, i1, tx, j0, j1, ty, k) / 100.0
+    c_f  = _bilinear_packed6_sample(s.fields, 4, i0, i1, tx, j0, j1, ty, k) / 100.0
+    sw_d = _bilinear_packed6_sample(s.fields, 5, i0, i1, tx, j0, j1, ty, k)
+    tau  = _bilinear_packed6_sample(s.fields, 6, i0, i1, tx, j0, j1, ty, k)
+
+    sigma = 5.670374419e-8
+    rho_a = 1.225
+    cp_a = 1005.0
+    Lv = 2.501e6
+    Cd = 1.3e-3
+    Ce = 1.5e-3
+
+    T_surf_K = T_surf + 273.15
+    esat_Ta = 611.2 * exp(17.67 * (Ta - 273.15) / (Ta - 29.65))
+    e_a = r_h * esat_Ta
+    esat_Ts = 0.98 * 611.2 * exp(17.67 * (T_surf_K - 273.15) / (T_surf_K - 29.65))
+    qsat_Ts = 0.622 * esat_Ts / (p_s - 0.378 * esat_Ts)
+    q_a = 0.622 * e_a / (p_s - 0.378 * e_a)
+
+    U = _wind_speed_from_stress_inline(tau)
+    sw_net = s.include_shortwave ? (1.0 - s.albedo) * sw_d : 0.0
+    e_hpa = e_a / 100.0
+    lw_clear = sigma * T_surf_K^4 * (0.39 - 0.05 * sqrt(e_hpa))
+    # Linear mid-latitude North Atlantic cloud factor (Clark et al. 1974 / Josey et al. 1997)
+    lw_cloud = 1.0 - 0.6 * c_f
+    lw_grad = 4.0 * sigma * T_surf_K^3 * (T_surf_K - Ta)
+    lw_net = lw_clear * lw_cloud + lw_grad
+    sens = rho_a * cp_a * Cd * U * (T_surf_K - Ta)
+    lat = rho_a * Lv * Ce * U * (qsat_Ts - q_a)
+
+    return sw_net - lw_net - sens - lat
+end
+
+@inline (s::SpatiotemporalBulkHeatFlux)(x, y, z, t, T_surf) = s(x, y, t, T_surf)
+
+@inline function shortwave_net(s::SpatiotemporalBulkHeatFlux, x, y, t)
+    nt = size(s.fields, 4)
+    k = if s.horizon <= 0.0 || nt <= 1
+        1
+    else
+        k_calc = unsafe_trunc(Int, floor(mod(Float64(t), s.horizon) / s.tstep)) + 1
+        k_calc > nt ? 1 : (k_calc < 1 ? 1 : k_calc)
+    end
+    fx = clamp((Float64(x) - s.x0) * s.inv_dx, 0.0, Float64(s.nx - 1))
+    fy = clamp((Float64(y) - s.y0) * s.inv_dy, 0.0, Float64(s.ny - 1))
+    i0 = min(s.nx - 1, max(1, unsafe_trunc(Int, floor(fx)) + 1))
+    j0 = min(s.ny - 1, max(1, unsafe_trunc(Int, floor(fy)) + 1))
+    tx = fx - Float64(i0 - 1)
+    ty = fy - Float64(j0 - 1)
+    i1 = s.nx > 1 ? i0 + 1 : 1
+    j1 = s.ny > 1 ? j0 + 1 : 1
+    sw_d = _bilinear_packed6_sample(s.fields, 5, i0, i1, tx, j0, j1, ty, k)
+    return (1.0 - s.albedo) * sw_d
+end
+
+function without_shortwave(s::SpatiotemporalBulkHeatFlux)
+    return SpatiotemporalBulkHeatFlux(
+        s.fields, s.x0, s.inv_dx, s.nx, s.y0, s.inv_dy, s.ny,
+        s.horizon, s.tstep, s.albedo, false
+    )
+end
 
 struct ConstantHeatFlux <: Function
     value::Float64
@@ -469,6 +747,14 @@ Adapt.adapt_structure(to, h::HaneyRelaxedHeatFlux) =
 
 @inline (h::HaneyRelaxedHeatFlux)(x, y, z, t, T_surf) =
     h(x, y, t, T_surf)
+
+@inline shortwave_net(h::HaneyRelaxedHeatFlux, x, y, t) = shortwave_net(h.base_flux, x, y, t)
+@inline shortwave_net(::Any, x, y, t) = 0.0
+
+function without_shortwave(h::HaneyRelaxedHeatFlux)
+    return HaneyRelaxedHeatFlux(without_shortwave(h.base_flux), h.lambda, h.t_target)
+end
+without_shortwave(f) = f
 
 """
     KinematicSurfaceHeatFlux{F}
@@ -622,14 +908,100 @@ function _validate_bulk_forcing_series(
     return cc_mean
 end
 
+function _regrid_atmo_3d_to_model_lattice(
+    ds::Tethys.TethysDataset,
+    var_name::String,
+    lons_src::Vector{Float64},
+    lats_src::Vector{Float64},
+    nt::Int,
+    x_nodes::Vector{Float64},
+    y_nodes::Vector{Float64},
+    projection;
+    scale::Float64 = 1.0,
+    chunk_size::Int = 1000
+)::Array{Float32, 3}
+    nx_m = length(x_nodes)
+    ny_m = length(y_nodes)
+    out = Array{Float32, 3}(undef, nx_m, ny_m, nt)
+    planar = projection !== nothing && is_planar(projection)
+
+    p_lon = issorted(lons_src) ? collect(eachindex(lons_src)) : sortperm(lons_src)
+    p_lat = issorted(lats_src) ? collect(eachindex(lats_src)) : sortperm(lats_src)
+    lo_s = lons_src[p_lon]
+    la_s = lats_src[p_lat]
+    n_lo = length(lo_s)
+    n_la = length(la_s)
+
+    ix0 = Matrix{Int}(undef, nx_m, ny_m)
+    ix1 = Matrix{Int}(undef, nx_m, ny_m)
+    wx  = Matrix{Float64}(undef, nx_m, ny_m)
+    iy0 = Matrix{Int}(undef, nx_m, ny_m)
+    iy1 = Matrix{Int}(undef, nx_m, ny_m)
+    wy  = Matrix{Float64}(undef, nx_m, ny_m)
+
+    for j in 1:ny_m, i in 1:nx_m
+        lon, lat = planar ? project_inverse(projection, x_nodes[i], y_nodes[j]) : (x_nodes[i], y_nodes[j])
+        if n_lo <= 1 || lon <= lo_s[1]
+            ix0[i, j] = 1; ix1[i, j] = 1; wx[i, j] = 0.0
+        elseif lon >= lo_s[end]
+            ix0[i, j] = n_lo; ix1[i, j] = n_lo; wx[i, j] = 0.0
+        else
+            k = searchsortedlast(lo_s, lon)
+            ix0[i, j] = k; ix1[i, j] = k + 1
+            wx[i, j] = (lon - lo_s[k]) / (lo_s[k + 1] - lo_s[k])
+        end
+        if n_la <= 1 || lat <= la_s[1]
+            iy0[i, j] = 1; iy1[i, j] = 1; wy[i, j] = 0.0
+        elseif lat >= la_s[end]
+            iy0[i, j] = n_la; iy1[i, j] = n_la; wy[i, j] = 0.0
+        else
+            k = searchsortedlast(la_s, lat)
+            iy0[i, j] = k; iy1[i, j] = k + 1
+            wy[i, j] = (lat - la_s[k]) / (la_s[k + 1] - la_s[k])
+        end
+    end
+
+    ga = ds.variables[var_name]
+    perm = Tethys.dim_permutation(ga.dims, :lon, :lat, :time)
+    tdim = findfirst(d -> Tethys.standardize_dimension_name(d.name) == :time, ga.dims)
+    for c_start in 1:chunk_size:nt
+        c_end = min(c_start + chunk_size - 1, nt)
+        raw_chunk = Array(selectdim(ga.data, tdim, c_start:c_end))
+        ord = perm == [1, 2, 3] ? raw_chunk : permutedims(raw_chunk, perm)
+        @inbounds for (local_t, k_t) in enumerate(c_start:c_end)
+            for j in 1:ny_m, i in 1:nx_m
+                a0 = p_lon[ix0[i, j]]; a1 = p_lon[ix1[i, j]]
+                b0 = p_lat[iy0[i, j]]; b1 = p_lat[iy1[i, j]]
+                tx = wx[i, j]; ty = wy[i, j]
+                v00 = Float64(ord[a0, b0, local_t])
+                v10 = Float64(ord[a1, b0, local_t])
+                v01 = Float64(ord[a0, b1, local_t])
+                v11 = Float64(ord[a1, b1, local_t])
+                val = (1.0 - tx) * (1.0 - ty) * v00 +
+                      tx * (1.0 - ty) * v10 +
+                      (1.0 - tx) * ty * v01 +
+                      tx * ty * v11
+                out[i, j, k_t] = Float32(val * scale)
+            end
+        end
+    end
+    return out
+end
+
 """
-    build_bulk_surface_flux(wind_file::AbstractString; albedo::Real = 0.06)
+    build_bulk_surface_flux(wind_file::AbstractString; albedo = 0.06, grid = nothing, projection = nothing)
 
 Read a surface-wind file and return `(stress_x, stress_y, heat_flux)` callables.
-Returns `TimeSeriesSurfaceStress` and `TimeSeriesBulkHeatFlux` structs for GPU and
-boundary condition compatibility.
+When `grid` is provided and the dataset resolves 2D spatial gradients, returns
+`SpatiotemporalSurfaceStress` and `SpatiotemporalBulkHeatFlux` on a compact model-coordinate
+lattice; otherwise returns 1D `TimeSeriesSurfaceStress` and `TimeSeriesBulkHeatFlux`.
 """
-function build_bulk_surface_flux(wind_file::AbstractString; albedo::Real = 0.06)
+function build_bulk_surface_flux(
+    wind_file::AbstractString;
+    albedo::Real = 0.06,
+    grid = nothing,
+    projection = nothing
+)
     try
         ds = Tethys.load_dataset(wind_file)
         needed = ("tau_x", "tau_y", "air_temperature", "surface_pressure",
@@ -675,7 +1047,70 @@ function build_bulk_surface_flux(wind_file::AbstractString; albedo::Real = 0.06)
             sw_mean = _spatial_mean_series_chunked(ds.variables["sw_down"].data, nt; time_dim = tdim("sw_down"))
             cc_raw = get(ds.variables["cloud_fraction"].attrs, "units", "")
             cc_u = (cc_raw === nothing || ismissing(cc_raw)) ? "" : string(cc_raw)
-            _validate_bulk_forcing_series(wind_file, ta_mean, ps_mean, rh_mean, cc_mean; cc_units = cc_u)
+            cc_scale = ((lowercase(strip(cc_u)) in ("1", "fraction", "dimensionless") || isempty(strip(cc_u))) &&
+                        !isempty(cc_mean) && maximum(cc_mean) <= 1.0) ? 100.0 : 1.0
+            _validate_bulk_forcing_series(wind_file, ta_mean, ps_mean, rh_mean, copy(cc_mean); cc_units = cc_u)
+
+            # Use 2D spatiotemporal GPU lattice when `grid` is supplied and dataset is 3D with spatial variance
+            if grid !== nothing && ndims(ds.variables["tau_x"].data) == 3 &&
+               haskey(ds.coords, :lon) && haskey(ds.coords, :lat)
+                lons_s = Float64.(first(Tethys.axis(ds, :lon)))
+                lats_s = Float64.(first(Tethys.axis(ds, :lat)))
+                sl_ta = Array(selectdim(ds.variables["air_temperature"].data, tdim("air_temperature"), 1))
+                sl_tx = Array(selectdim(ds.variables["tau_x"].data, tdim("tau_x"), 1))
+                has_spatial_var = (maximum(sl_ta) - minimum(sl_ta) > 1e-4) ||
+                                  (maximum(sl_tx) - minimum(sl_tx) > 1e-9)
+                if has_spatial_var && length(lons_s) >= 2 && length(lats_s) >= 2
+                    x_rng, y_rng = model_coordinate_ranges(grid)
+                    nx_m, ny_m = 16, 12
+                    x_nodes = collect(range(Float64(x_rng[1]), Float64(x_rng[2]); length = nx_m))
+                    y_nodes = collect(range(Float64(y_rng[1]), Float64(y_rng[2]); length = ny_m))
+                    x0 = x_nodes[1]
+                    y0 = y_nodes[1]
+                    inv_dx = (x_nodes[end] - x0) > 0 ? (nx_m - 1) / (x_nodes[end] - x0) : 0.0
+                    inv_dy = (y_nodes[end] - y0) > 0 ? (ny_m - 1) / (y_nodes[end] - y0) : 0.0
+
+                    tx_3d = _regrid_atmo_3d_to_model_lattice(
+                        ds, "tau_x", lons_s, lats_s, nt, x_nodes, y_nodes, projection; scale = tx_scale
+                    )
+                    ty_3d = _regrid_atmo_3d_to_model_lattice(
+                        ds, "tau_y", lons_s, lats_s, nt, x_nodes, y_nodes, projection; scale = tx_scale
+                    )
+                    packed_hf = Array{Float32, 4}(undef, 6, nx_m, ny_m, nt)
+                    packed_hf[1, :, :, :] = _regrid_atmo_3d_to_model_lattice(
+                        ds, "air_temperature", lons_s, lats_s, nt, x_nodes, y_nodes, projection
+                    )
+                    packed_hf[2, :, :, :] = _regrid_atmo_3d_to_model_lattice(
+                        ds, "surface_pressure", lons_s, lats_s, nt, x_nodes, y_nodes, projection
+                    )
+                    packed_hf[3, :, :, :] = _regrid_atmo_3d_to_model_lattice(
+                        ds, "relative_humidity", lons_s, lats_s, nt, x_nodes, y_nodes, projection
+                    )
+                    packed_hf[4, :, :, :] = _regrid_atmo_3d_to_model_lattice(
+                        ds, "cloud_fraction", lons_s, lats_s, nt, x_nodes, y_nodes, projection; scale = cc_scale
+                    )
+                    packed_hf[5, :, :, :] = _regrid_atmo_3d_to_model_lattice(
+                        ds, "sw_down", lons_s, lats_s, nt, x_nodes, y_nodes, projection
+                    )
+                    @inbounds for k_t in 1:nt, j_m in 1:ny_m, i_m in 1:nx_m
+                        packed_hf[6, i_m, j_m, k_t] = hypot(tx_3d[i_m, j_m, k_t], ty_3d[i_m, j_m, k_t])
+                    end
+
+                    stress_x = SpatiotemporalSurfaceStress(
+                        tx_3d, x0, inv_dx, nx_m, y0, inv_dy, ny_m, horizon, tstep
+                    )
+                    stress_y = SpatiotemporalSurfaceStress(
+                        ty_3d, x0, inv_dx, nx_m, y0, inv_dy, ny_m, horizon, tstep
+                    )
+                    heat_flux = SpatiotemporalBulkHeatFlux(
+                        packed_hf, x0, inv_dx, nx_m, y0, inv_dy, ny_m,
+                        horizon, tstep, Float64(albedo)
+                    )
+                    return (stress_x, stress_y, heat_flux)
+                end
+            end
+
+            cc_mean .*= cc_scale
             tau_mean = _spatial_mean_mag_series_chunked(
                 ds.variables["tau_x"].data,
                 ds.variables["tau_y"].data,

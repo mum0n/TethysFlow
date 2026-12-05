@@ -104,4 +104,31 @@ const OCEAN_TMP_ANIM = joinpath(@__DIR__, "outputs", "_test_geoceanmodel_anim")
     @test ss_opts.anim_depth === :bottom
     @test ss_opts.anim_variable === :temperature
     @test ss_opts.animate_hydro === true
+
+    # Calendar date formatting and projected animation rendering
+    local origin_dt = TethysFlow._parse_iso_datetime("2019-12-01T00:00:00Z")
+    @test TethysFlow._format_frame_time_label(0.0, origin_dt) == "2019-12-01"
+    @test TethysFlow._format_frame_time_label(31 * 86400.0, origin_dt) == "2020-01-01"
+    @test TethysFlow._format_frame_time_label(548 * 86400.0, origin_dt) == "2021-06-01"
+    @test TethysFlow._format_frame_time_label(3600.0, nothing) == "t = 1.0 h"
+
+    local proj_lcc = TethysFlow.build_projection(
+        projection = "lambert",
+        lon_center = -61.5,
+        lat_center = 45.95,
+        lat_1 = 42.5,
+        lat_2 = 48.5,
+        rotation_deg = 24.5
+    )
+    local proj_out = joinpath(OCEAN_TMP_ANIM, "projected_temp.gif")
+    local proj_path = TethysFlow.animate_hydrodynamic_field(
+        d;
+        variable = :temperature,
+        depth = :bottom,
+        output_path = proj_out,
+        n_frames = 2,
+        projection = proj_lcc,
+        time_origin_iso = "2019-12-01T00:00:00Z"
+    )
+    @test isfile(proj_path) && filesize(proj_path) > 0
 end

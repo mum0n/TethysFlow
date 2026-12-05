@@ -127,8 +127,11 @@ struct HydrodynamicOptions
     target_cfl               :: Float64
     surface_heat_flux        :: Float64
     bulk_heat_flux           :: Bool
+    penetrative_shortwave    :: Bool
+    enable_sea_ice           :: Bool
     tidal_placement          :: Symbol
     sst_damping_coefficient  :: Float64
+    sss_restoring_timescale  :: Float64
     sst_target               :: Float64
     spinup_hours             :: Float64
     divergence_velocity_limit :: Float64
@@ -369,8 +372,11 @@ function HydrodynamicOptions(;
     target_cfl            :: Real = 0.2,
     surface_heat_flux     :: Real = 50.0,
     bulk_heat_flux        :: Bool = true,
+    penetrative_shortwave :: Bool = false,
+    enable_sea_ice        :: Bool = false,
     tidal_placement       :: Symbol = :boundary,
     sst_damping_coefficient :: Real = 0.0,
+    sss_restoring_timescale :: Real = 0.0,
     sst_target            :: Real = 12.0,
     spinup_hours          :: Real = 720.0,
     divergence_velocity_limit :: Real = 20.0,
@@ -528,8 +534,11 @@ function HydrodynamicOptions(;
         Float64(target_cfl),
         Float64(surface_heat_flux),
         bulk_heat_flux,
+        penetrative_shortwave,
+        enable_sea_ice,
         tidal_placement,
         Float64(sst_damping_coefficient),
+        Float64(sss_restoring_timescale),
         Float64(sst_target),
         Float64(spinup_hours),
         Float64(divergence_velocity_limit),
@@ -730,6 +739,7 @@ struct HydrodynamicConfig
     bathy_smoothing_passes   :: Int
     surface_heat_flux        :: Float64
     sst_damping_coefficient  :: Float64
+    sss_restoring_timescale  :: Float64
     sst_target               :: Float64
     boundary_method          :: Symbol
     active_boundaries        :: Vector{Symbol}

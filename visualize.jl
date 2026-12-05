@@ -55,8 +55,8 @@ Options:
     --bottom                  Extract the deepest wet cell at each (x, y) point.
     --crs=PROJ                Map projection: lambert (default) or utm20.
     --store=PATH              Path to hydrodynamics.zarr store.
-    --interval-days=DAYS      Minimum days between animation frames (default: 0.0).
-    --fps=FPS                 Animation frame rate in frames per second (default: 10).
+    --interval-days=DAYS      Minimum days between animation frames (default: 1.0).
+    --fps=FPS                 Animation frame rate in frames per second (default: 1).
     --output-dir=DIR          Directory for output files (default: <store_dir>/outputs).
     -h, --help                Show this help message and exit.
 """)
@@ -185,16 +185,16 @@ function _draw_projected_coastline!(ax, segs)
 end
 
 function _build_projection(crs_opt::Symbol, ds)
-    lon_c = Float64(get(ds.attrs, "lon_center", -62.0))
-    lat_c = Float64(get(ds.attrs, "lat_center", 44.5))
+    lon_c = Float64(get(ds.attrs, "lon_center", -61.5))
+    lat_c = Float64(get(ds.attrs, "lat_center", 45.95))
     if crs_opt === :utm20
         return Tethys.build_projection(;
             projection = "utm", zone = 20, lon_center = lon_c, lat_center = lat_c
         ), "Eastings (km, UTM 20N)", "Northings (km, UTM 20N)"
     else
-        rot = Float64(get(ds.attrs, "rotation_deg", 35.0))
-        lat1 = Float64(get(ds.attrs, "projection_lat1", 42.0))
-        lat2 = Float64(get(ds.attrs, "projection_lat2", 47.0))
+        rot = Float64(get(ds.attrs, "rotation_deg", 24.5))
+        lat1 = Float64(get(ds.attrs, "projection_lat1", 42.5))
+        lat2 = Float64(get(ds.attrs, "projection_lat2", 48.5))
         return Tethys.build_projection(;
             projection = "lambert",
             lon_center = lon_c, lat_center = lat_c,
@@ -489,8 +489,8 @@ function run_animate(;
     var_sym::Symbol = :temperature,
     target_depth::Union{Nothing,Float64} = nothing,
     is_bottom::Bool = false,
-    interval_days::Float64 = 0.0,
-    fps::Int = 10,
+    interval_days::Float64 = 1.0,
+    fps::Int = 1,
     crs::Symbol = :lambert,
 )
     fps >= 1 || error("FPS must be >= 1, got $fps.")
@@ -522,7 +522,10 @@ function run_animate(;
     end
     isfinite(lo_global) && isfinite(hi_global) || error("No finite values for $var_sym at $depth_label.")
 
-    if is_div
+    if is_bottom && var_sym === :temperature
+        cmap = Reverse(:RdYlBu)
+        colorrange = (-1.5, 10.0)
+    elseif is_div
         m = max(abs(lo_global), abs(hi_global))
         m = m == 0.0 ? 1e-6 : m
         colorrange = (-m, m)
@@ -735,8 +738,8 @@ function parse_cli(args::Vector{String})
     target_depth = nothing
     is_bottom = false
     store_path = _default_hydrodynamics_store()
-    interval_days = 0.0
-    fps = 10
+    interval_days = 1.0
+    fps = 1
     output_dir = nothing
     crs = :lambert
     positional = String[]

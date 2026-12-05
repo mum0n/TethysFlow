@@ -1008,42 +1008,63 @@ struct TidalCoefficientGrid{N, NX, NY, NT}
     omega::NTuple{N, Float64}
 end
 
-struct TidalVelocityField{G} <: Function
-    grid::G
-    is_u::Bool
+struct TidalVelocityField{N, NT} <: Function
+    x0::Float64
+    dx::Float64
+    y0::Float64
+    dy::Float64
+    nx::Int
+    ny::Int
+    re::NTuple{NT, Float64}
+    im::NTuple{NT, Float64}
+    omega::NTuple{N, Float64}
 end
-Adapt.adapt_structure(to, f::TidalVelocityField) = TidalVelocityField(Adapt.adapt(to, f.grid), f.is_u)
 
-@inline function (f::TidalVelocityField)(x, y, z, t)
-    g = f.grid
-    fx = (x - g.x0) / g.dx
-    fy = (y - g.y0) / g.dy
-    (fx < 0 || fy < 0 || fx > g.nx - 1 || fy > g.ny - 1) && return 0.0
-    i = min(g.nx - 1, max(1, floor(Int, fx) + 1))
-    j = min(g.ny - 1, max(1, floor(Int, fy) + 1))
-    tx = fx - (i - 1)
-    ty = fy - (j - 1)
-    a = (1 - tx) * (1 - ty)
-    b = tx * (1 - ty)
-    c = (1 - tx) * ty
+function TidalVelocityField(
+    g::TidalCoefficientGrid{N, NX, NY, NT},
+    is_u::Bool
+) where {N, NX, NY, NT}
+    src_re = is_u ? g.uRe : g.vRe
+    src_im = is_u ? g.uIm : g.vIm
+    return TidalVelocityField{N, NT}(
+        g.x0, g.dx, g.y0, g.dy, g.nx, g.ny, src_re, src_im, g.omega
+    )
+end
+
+Adapt.adapt_structure(to, f::TidalVelocityField) = f
+Oceananigans.Architectures.on_architecture(
+    ::Oceananigans.Architectures.AbstractArchitecture,
+    f::TidalVelocityField
+) = f
+
+@inline function (f::TidalVelocityField{N, NT})(x, y, z, t) where {N, NT}
+    fx = (x - f.x0) / f.dx
+    fy = (y - f.y0) / f.dy
+    (fx < 0.0 || fy < 0.0 || fx > f.nx - 1 || fy > f.ny - 1) && return 0.0
+    i = min(f.nx - 1, max(1, unsafe_trunc(Int, floor(fx)) + 1))
+    j = min(f.ny - 1, max(1, unsafe_trunc(Int, floor(fy)) + 1))
+    tx = fx - Float64(i - 1)
+    ty = fy - Float64(j - 1)
+    a = (1.0 - tx) * (1.0 - ty)
+    b = tx * (1.0 - ty)
+    c = (1.0 - tx) * ty
     d = tx * ty
-    N = length(g.omega)
     s = 0.0
-    Re = f.is_u ? g.uRe : g.vRe
-    Im = f.is_u ? g.uIm : g.vIm
-    for k in 1:N
-        re = Re[k + N*((j-1) + g.ny*(i-1))] * a +
-             Re[k + N*((j-1) + g.ny*(i))] * b +
-             Re[k + N*((j) + g.ny*(i-1))] * c +
-             Re[k + N*((j) + g.ny*(i))] * d
-        im = Im[k + N*((j-1) + g.ny*(i-1))] * a +
-             Im[k + N*((j-1) + g.ny*(i))] * b +
-             Im[k + N*((j) + g.ny*(i-1))] * c +
-             Im[k + N*((j) + g.ny*(i))] * d
-        w = g.omega[k]
+    Re = f.re
+    Im = f.im
+    @inbounds for k in 1:N
+        idx00 = k + N * ((j - 1) + f.ny * (i - 1))
+        idx10 = k + N * ((j - 1) + f.ny * i)
+        idx01 = k + N * (j + f.ny * (i - 1))
+        idx11 = k + N * (j + f.ny * i)
+        re = Float64(Re[idx00]) * a + Float64(Re[idx10]) * b +
+             Float64(Re[idx01]) * c + Float64(Re[idx11]) * d
+        im = Float64(Im[idx00]) * a + Float64(Im[idx10]) * b +
+             Float64(Im[idx01]) * c + Float64(Im[idx11]) * d
+        w = f.omega[k]
         s += re * cos(w * t) + im * sin(w * t)
     end
-    s
+    return s
 end
 
 # `NT = N*NX*NY` is a fourth parameter rather than a computed product, because type

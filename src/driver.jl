@@ -59,6 +59,13 @@ function _reference_year(opts::HydrodynamicOptions)::Int
         "The run's reference time '$(opts.wind_time_iso)' does not begin with a four-digit " *
         "year, so the year this run stands for cannot be read from it. Write " *
         "[data] wind_time_iso as YYYY-MM-DDTHH:MM:SSZ.")
+    if opts.spinup_hours > 0.0
+        try
+            dt0 = DateTime(replace(stamp, r"Z$" => ""))
+            return Dates.year(dt0 + Hour(round(Int, opts.spinup_hours)))
+        catch
+        end
+    end
     return parse(Int, m.captures[1])
 end
 
@@ -225,12 +232,32 @@ tracking bathymetry function and the figure backgrounds are all one sea floor. F
 file location are `Tethys`'s decision; this only states the source, the range, and
 where the artefact is kept.
 """
+function _bathy_cache_matches(
+    lon::AbstractVector,
+    lat::AbstractVector,
+    lon_range::Tuple{<:Real, <:Real},
+    lat_range::Tuple{<:Real, <:Real},
+    source::Symbol
+)::Bool
+    (isempty(lon) || isempty(lat)) && return false
+    tol = 0.15
+    minimum(lon) <= Float64(lon_range[1]) + tol || return false
+    maximum(lon) >= Float64(lon_range[2]) - tol || return false
+    minimum(lat) <= Float64(lat_range[1]) + tol || return false
+    maximum(lat) >= Float64(lat_range[2]) - tol || return false
+    if source in (:nwa_bathymetry, :nwa) && length(lon) >= 2 && length(lat) >= 2
+        dlon = abs(Float64(lon[end]) - Float64(lon[1])) / (length(lon) - 1)
+        dlat = abs(Float64(lat[end]) - Float64(lat[1])) / (length(lat) - 1)
+        (dlon <= 0.03 && dlat <= 0.03) || return false
+    end
+    return true
+end
+
 function _run_bathymetry(; opts::HydrodynamicOptions, force::Bool = false)
     source = _run_bathymetry_source(opts)
     output_path = _run_bathymetry_path(opts)
     
-    # Fast path: If the bathymetry dataset has already been fetched and cached,
-    # load it directly via Tethys.load_dataset without invoking Tethys.
+    # Fast path: reuse cached bathymetry only when it covers the configured domain and resolution.
     if !force && (isfile(output_path) || isdir(output_path))
         ds = Tethys.load_dataset(output_path)
         elev_var = haskey(ds.variables, "elevation") ? "elevation" :
@@ -239,10 +266,13 @@ function _run_bathymetry(; opts::HydrodynamicOptions, force::Bool = false)
         perm = Tethys.dim_permutation(elev_ga.dims, :lon, :lat)
         lon, _ = Tethys.axis(ds, :lon)
         lat, _ = Tethys.axis(ds, :lat)
-        raw = Array{Float64}(elev_ga.data)
-        elevation = ndims(raw) == 1 ? reshape(raw, :, 1) : permutedims(raw, perm)
-        return (source = source, output_path = output_path, elevation = elevation,
-                lon = lon, lat = lat)
+        if _bathy_cache_matches(lon, lat, opts.domain_lon, opts.domain_lat, source)
+            raw = Array{Float64}(elev_ga.data)
+            elevation = ndims(raw) == 1 ? reshape(raw, :, 1) : permutedims(raw, perm)
+            return (source = source, output_path = output_path, elevation = elevation,
+                    lon = lon, lat = lat)
+        end
+        println("Cached bathymetry at $(output_path) does not cover $(opts.domain_lon) x $(opts.domain_lat) at target resolution; refreshing...")
     end
 
     bathy = Tethys.bathymetry_field(;
@@ -250,7 +280,7 @@ function _run_bathymetry(; opts::HydrodynamicOptions, force::Bool = false)
         lon_range = opts.domain_lon,
         lat_range = opts.domain_lat,
         output_path = output_path,
-        force = force
+        force = true
     )
     println("Bathymetry source: $(source) (", Tethys.BATHYMETRY_SOURCES[source], ")")
     return (source = source, output_path = output_path, elevation = bathy.elevation,
@@ -286,14 +316,27 @@ function run_segment_data(; opts::HydrodynamicOptions = HydrodynamicOptions())
     # rejects any other suffix. The `.dat` name it used to carry was Parquet bytes under a
     # mislabel, which let the fetch succeed and the later read fail.
     coastline_file = joinpath(opts.input_dir, "coastline.parquet")
-    if !isfile(coastline_file)
+    coast_valid = if isfile(coastline_file)
+        try
+            polys_chk = Tethys.load_coastline_polygons(coastline_file)
+            !isempty(polys_chk) &&
+                minimum(minimum(p.lons) for p in polys_chk) <= opts.domain_lon[1] + 2.0 &&
+                maximum(maximum(p.lats) for p in polys_chk) >= opts.domain_lat[2] - 2.0
+        catch
+            false
+        end
+    else
+        false
+    end
+    if !coast_valid
         src = opts.coastline_source
         println("Retrieving coastline ($(src))...")
         Tethys.fetch_natural_earth_coastline(
             lon_range = opts.domain_lon,
             lat_range = opts.domain_lat,
             resolution = replace(src, "natural_earth_" => ""),
-            output_path = coastline_file
+            output_path = coastline_file,
+            force = true
         )
     end
 
@@ -318,24 +361,16 @@ function run_segment_data(; opts::HydrodynamicOptions = HydrodynamicOptions())
     bathy = _run_bathymetry(; opts = opts)
     bathy_file = bathy.output_path
 
-    if !isfile(wind_file) && !isdir(wind_file)
-        # Time-varying ERA5: fetch a window covering spinup + simulation so the
-        # forcing advances through real weather instead of cycling a single day.
-        # wind_time_iso is the START of that window (i.e. spinup start); production
-        # then begins after spinup_hours have elapsed.
-        total_hours = opts.spinup_hours + opts.sim_duration / 3600.0
-        end_dt = DateTime(replace(strip(opts.wind_time_iso), r"Z$" => "")) + Hour(ceil(Int, total_hours))
-        wind_end_iso = Dates.format(end_dt, "yyyy-mm-ddTHH:MM:SS") * "Z"
-        println("Retrieving surface winds ($(opts.wind_source)) for $(opts.wind_time_iso) -> $(wind_end_iso)...")
-        wind_res = fetch_surface_winds(opts.wind_source; lon_range = opts.domain_lon,
-                                       lat_range = opts.domain_lat, time_iso = opts.wind_time_iso,
-                                       end_time_iso = wind_end_iso,
-                                       output_path = wind_file)
-        if wind_res isa AbstractString && (isfile(wind_res) || isdir(wind_res))
-            wind_file = wind_res
-        end
-    else
-        println("Using existing real surface winds file/store: $wind_file")
+    total_hours = opts.spinup_hours + opts.sim_duration / 3600.0
+    end_dt = DateTime(replace(strip(opts.wind_time_iso), r"Z$" => "")) + Hour(ceil(Int, total_hours))
+    wind_end_iso = Dates.format(end_dt, "yyyy-mm-ddTHH:MM:SS") * "Z"
+    println("Resolving surface winds ($(opts.wind_source)) for $(opts.wind_time_iso) -> $(wind_end_iso)...")
+    wind_res = fetch_surface_winds(opts.wind_source; lon_range = opts.domain_lon,
+                                   lat_range = opts.domain_lat, time_iso = opts.wind_time_iso,
+                                   end_time_iso = wind_end_iso,
+                                   output_path = wind_file)
+    if wind_res isa AbstractString && (isfile(wind_res) || isdir(wind_res))
+        wind_file = wind_res
     end
 
     if opts.enable_tides
@@ -564,6 +599,7 @@ function run_segment_grid(; opts::HydrodynamicOptions = HydrodynamicOptions())
         println("  Vertical:  Oceananigans default (nz=$(opts.grid_size[3]) evenly spaced faces)")
     end
 
+    reclaim_gpu_memory!()
     return (base_grid = base_grid, immersed_grid = immersed_grid, projection = proj)
 end
 
@@ -587,10 +623,12 @@ It has to be larger: the model needs the water just *outside* its own edges, and
 to the study domain would put the interpolation's edge exactly on the sponge.
 """
 function fetch_boundary_tracers(source::Symbol, opts)
+    glorys_yr = clamp(_reference_year(opts), 1993, 2020)
     return Tethys.fetch_boundary_hydrography(source;
         lon_range = opts.embedding_lon, lat_range = opts.embedding_lat,
         input_dir = opts.input_dir,
         month = opts.hydrography_month,
+        year = glorys_yr,
         with_velocities = true)
 end
 
@@ -637,7 +675,7 @@ end
 
 function boundary_velocity_source_path(opts::HydrodynamicOptions)
     lon, lat = opts.embedding_lon, opts.embedding_lat
-    yr = _reference_year(opts)
+    yr = clamp(_reference_year(opts), 1993, 2020)
     src = opts.ocean_boundary_source === :glorys12v1 ? "glorys" :
           string(opts.ocean_boundary_source)
     stem = "boundary_$(src)_$(yr)_$(lon[1])_$(lon[2])_$(lat[1])_$(lat[2])_uv"
@@ -645,15 +683,6 @@ function boundary_velocity_source_path(opts::HydrodynamicOptions)
     netcdf = joinpath(opts.input_dir, stem * ".nc")
     isdir(zarr) && return zarr
     isfile(netcdf) && return netcdf
-    if isdir(opts.input_dir)
-        pat = "_$(lon[1])_$(lon[2])_$(lat[1])_$(lat[2])_uv"
-        for entry in sort(readdir(opts.input_dir))
-            if startswith(entry, "boundary_") && occursin(pat, entry) &&
-               (endswith(entry, ".zarr") || endswith(entry, ".nc"))
-                return joinpath(opts.input_dir, entry)
-            end
-        end
-    end
     error("Boundary velocities were returned but their source file was not found " *
           "in $(opts.input_dir); expected $(basename(zarr)) or $(basename(netcdf)).")
 end
@@ -876,7 +905,11 @@ function run_segment_model(;
         # that relaxes toward the same velocity but under the tracer's mask and rate.
         boundary_tracer_data = NamedTuple(k => boundary_data[k] for k in (:T, :S) if haskey(boundary_data, k))
         t0_dt_obc = DateTime(replace(strip(opts.wind_time_iso), r"Z$" => ""))
-        t0_month = Float64(Dates.month(t0_dt_obc)) + (Dates.day(t0_dt_obc) - 1) / 30.0
+        # Copernicus P1M-m monthly averages represent mid-month (~15th) water masses.
+        t0_month = mod(
+            Float64(Dates.month(t0_dt_obc)) - 1.0 + (Dates.day(t0_dt_obc) - 15.0) / 30.4375,
+            12.0
+        ) + 1.0
         if haskey(boundary_data, :u) && haskey(boundary_data, :v)
             raw_velocity_file = boundary_velocity_source_path(opts)
             projected_velocity_file = ensure_projected_vector_dataset(
@@ -962,7 +995,7 @@ function run_segment_model(;
                 "Atmospheric forcing is requested but the surface-wind file $(wind_path) is " *
                 "missing. Run the data-ingestion segment, or disable atmospheric forcing.")
         end
-        sx, sy, hx = build_bulk_surface_flux(wind_path)
+        sx, sy, hx = build_bulk_surface_flux(wind_path; grid = target_grid, projection = proj)
         if isnothing(sx)
             error(
                 "Atmospheric forcing is requested but $(basename(wind_path)) has no bulk " *
@@ -989,7 +1022,11 @@ function run_segment_model(;
             )
         end
         raw_flux = want_bulk ? hx : opts.surface_heat_flux
-        applied_flux = if opts.sst_damping_coefficient > 0.0
+        use_field_sst_restoring = opts.sst_damping_coefficient > 0.0 &&
+                                  !isnothing(boundary_tracer_data) &&
+                                  haskey(boundary_tracer_data, :T) &&
+                                  opts.boundary_method != :none
+        applied_flux = if opts.sst_damping_coefficient > 0.0 && !use_field_sst_restoring
             λ = opts.sst_damping_coefficient
             T_target = opts.sst_target
             if raw_flux isa Function
@@ -1035,7 +1072,8 @@ function run_segment_model(;
     # Wind stress has already been rotated at every source-grid point and read from the
     # run-local projected-forcing sidecar. Keep its time-series representation intact for
     # GPU adaptation. The fallback inflow remains geographic and is rotated by the model.
-    if wind_x isa TimeSeriesSurfaceStress && wind_y isa TimeSeriesSurfaceStress
+    if (wind_x isa Union{TimeSeriesSurfaceStress, SpatiotemporalSurfaceStress}) &&
+       (wind_y isa Union{TimeSeriesSurfaceStress, SpatiotemporalSurfaceStress})
         wind_x_rot = wind_x
         wind_y_rot = wind_y
     elseif wind_x isa Number && wind_y isa Number
@@ -1059,59 +1097,103 @@ function run_segment_model(;
             "Expected :none, :nudging, or :optimal_interpolation."
         ))
     obs_forcing = NamedTuple()
+    obs_updaters = GriddedObservationUpdater[]
     if opts.obs_assimilation_method !== :none
         try
             t0_dt = DateTime(replace(strip(opts.wind_time_iso), r"Z$" => ""))
-            empty_obs() = (
-                lon = Float64[],
-                lat = Float64[],
-                time = Float64[],
-                depth = Float64[],
-                value = Float64[],
-            )
-            bobs = if isfile(opts.obs_bottom_temperature_file)
-                load_observation_csv(opts.obs_bottom_temperature_file; t0 = t0_dt)
-            else
-                isempty(strip(opts.obs_bottom_temperature_file)) || @warn(
-                    "Bottom temperature observation file not found: " *
-                    "$(opts.obs_bottom_temperature_file)"
-                )
-                empty_obs()
+            t_win = 15.0 * 86400.0
+            t_lo = -t_win
+            t_hi = Float64(opts.sim_duration) + t_win
+            resolve_obs_path(p) = begin
+                ps = strip(String(p))
+                isempty(ps) && return ""
+                (isfile(ps) || isdir(ps)) && return ps
+                cand = joinpath(opts.input_dir, ps)
+                (isfile(cand) || isdir(cand)) && return cand
+                return ps
             end
-            pobs = if isfile(opts.obs_profile_file)
-                load_observation_csv(opts.obs_profile_file; t0 = t0_dt)
-            else
-                isempty(strip(opts.obs_profile_file)) || @warn(
-                    "Profile observation file not found: $(opts.obs_profile_file)"
-                )
-                empty_obs()
-            end
-            obs = (
-                lon = vcat(bobs.lon, pobs.lon),
-                lat = vcat(bobs.lat, pobs.lat),
-                time = vcat(bobs.time, pobs.time),
-                depth = vcat(bobs.depth, pobs.depth),
-                value = vcat(bobs.value, pobs.value),
+            bot_path = resolve_obs_path(opts.obs_bottom_temperature_file)
+            prof_path = resolve_obs_path(opts.obs_profile_file)
+
+            bobs_T = load_observation_store(
+                bot_path; t0 = t0_dt, t_start_sec = t_lo, t_end_sec = t_hi,
+                lon_range = opts.domain_lon, lat_range = opts.domain_lat,
+                variable = :temperature
             )
-            if !isempty(obs.value)
-                eff_tau = if opts.obs_assimilation_method === :optimal_interpolation
-                    gain = opts.obs_B / (opts.obs_B + opts.obs_R)
-                    opts.obs_nudging_tau / gain
-                else
-                    opts.obs_nudging_tau
-                end
-                of = build_observation_nudging(
-                    obs;
-                    tau = eff_tau,
+            pobs_T = load_observation_store(
+                prof_path; t0 = t0_dt, t_start_sec = t_lo, t_end_sec = t_hi,
+                lon_range = opts.domain_lon, lat_range = opts.domain_lat,
+                variable = :temperature
+            )
+            pobs_S = load_observation_store(
+                prof_path; t0 = t0_dt, t_start_sec = t_lo, t_end_sec = t_hi,
+                lon_range = opts.domain_lon, lat_range = opts.domain_lat,
+                variable = :salinity
+            )
+
+            obs_T = (
+                lon = vcat(bobs_T.lon, pobs_T.lon),
+                lat = vcat(bobs_T.lat, pobs_T.lat),
+                time = vcat(bobs_T.time, pobs_T.time),
+                depth = vcat(bobs_T.depth, pobs_T.depth),
+                value = vcat(bobs_T.value, pobs_T.value),
+            )
+            clamp_bot_T = vcat(trues(length(bobs_T.value)), falses(length(pobs_T.value)))
+            r_eff = opts.obs_assimilation_method === :optimal_interpolation ? opts.obs_R : 0.0
+
+            f_pairs = Pair{Symbol, Any}[]
+            if !isempty(obs_T.value)
+                res_T = build_gridded_observation_nudging(
+                    target_grid, obs_T;
+                    tracer_name = :T,
+                    tau = opts.obs_nudging_tau,
+                    B = opts.obs_B,
+                    R = r_eff,
+                    horizontal_radius_m = 25_000.0,
+                    vertical_radius_m = 15.0,
+                    time_window_seconds = t_win,
+                    time_sigma_seconds = 7.0 * 86400.0,
+                    projection = proj,
+                    clamp_to_bottom = clamp_bot_T,
                     vmin = opts.obs_qc_vmin,
                     vmax = opts.obs_qc_vmax,
-                    projection = proj,
-                    max_distance = 50_000.0,
-                    max_time_offset = 86_400.0,
                 )
-                if !isnothing(of)
-                    obs_forcing = (T = of,)
+                if !isnothing(res_T)
+                    push!(f_pairs, :T => res_T.forcing)
+                    push!(obs_updaters, res_T.updater)
                 end
+            end
+            if !isempty(pobs_S.value)
+                res_S = build_gridded_observation_nudging(
+                    target_grid, pobs_S;
+                    tracer_name = :S,
+                    tau = opts.obs_nudging_tau,
+                    B = opts.obs_B,
+                    R = r_eff,
+                    horizontal_radius_m = 25_000.0,
+                    vertical_radius_m = 15.0,
+                    time_window_seconds = t_win,
+                    time_sigma_seconds = 7.0 * 86400.0,
+                    projection = proj,
+                    clamp_to_bottom = false,
+                    vmin = 0.0,
+                    vmax = 45.0,
+                )
+                if !isnothing(res_S)
+                    push!(f_pairs, :S => res_S.forcing)
+                    push!(obs_updaters, res_S.updater)
+                end
+            end
+            if !isempty(f_pairs)
+                obs_forcing = NamedTuple(Tuple(f_pairs))
+                println(
+                    "Observation assimilation ($(opts.obs_assimilation_method)): " *
+                    "$(length(bobs_T.value)) bottom T, $(length(pobs_T.value)) profile T, " *
+                    "$(length(pobs_S.value)) profile S records selected for focus window."
+                )
+            else
+                println("Observation assimilation ($(opts.obs_assimilation_method)): " *
+                        "0 observations found in focus window; running free-physics.")
             end
         catch err
             @warn "Observation nudging disabled: $(sprint(showerror, err))"
@@ -1174,7 +1256,20 @@ function run_segment_model(;
         tidal_placement = opts.tidal_placement,
         projection = proj,
         coriolis_latitude = opts.coriolis_latitude,
+        penetrative_shortwave = opts.penetrative_shortwave,
+        enable_sea_ice = opts.enable_sea_ice,
+        sst_damping_coefficient = (!isnothing(boundary_tracer_data) &&
+                                   haskey(boundary_tracer_data, :T) &&
+                                   opts.boundary_method != :none) ?
+                                  opts.sst_damping_coefficient : 0.0,
+        sss_restoring_timescale = (!isnothing(boundary_tracer_data) &&
+                                   haskey(boundary_tracer_data, :S) &&
+                                   opts.boundary_method != :none) ?
+                                  opts.sss_restoring_timescale : 0.0,
     )
+    if !isempty(obs_updaters)
+        _MODEL_OBS_UPDATERS[model] = obs_updaters
+    end
 
     # Initial thermal and haline stratification.
     #
@@ -1345,6 +1440,7 @@ function run_segment_model(;
     println("  Shallow Bank (h=40m,  U=1.1m/s): χ = $(round(chi_bank, digits=2)) (well-mixed if < 1.5)")
     println("  Deep Shelf   (h=150m, U=0.2m/s): χ = $(round(chi_shelf, digits=2)) (stratified if > 2.0)")
 
+    reclaim_gpu_memory!()
     return (
         model = model,
         tidal_forcing = tidal_forcing,
@@ -1903,13 +1999,27 @@ function render_hydrodynamic_animation_if_requested(
         isfile(path) ? Tethys.load_coastline_polygons(path) : nothing
     end
     anim_fmt = lowercase(opts.anim_format) == "gif" ? "gif" : "mp4"
+    anim_out_dir = joinpath(opts.output_dir, "outputs")
     anim_file_path = if !isempty(strip(opts.anim_output_path))
         opts.anim_output_path
     elseif opts.anim_variable == :dashboard
-        joinpath(opts.output_dir, "hydrodynamic_dashboard_animation.$(anim_fmt)")
+        joinpath(anim_out_dir, "hydrodynamic_dashboard_animation.$(anim_fmt)")
     else
-        joinpath(opts.output_dir, "hydrodynamic_$(opts.anim_variable)_animation.$(anim_fmt)")
+        joinpath(anim_out_dir, "hydrodynamic_$(opts.anim_variable)_animation.$(anim_fmt)")
     end
+
+    anim_proj = build_projection(
+        projection = opts.projection,
+        zone = opts.projection_zone,
+        lat_1 = opts.projection_lat1,
+        lat_2 = opts.projection_lat2,
+        lon_center = opts.lon_center,
+        lat_center = opts.lat_center,
+        rotation_deg = opts.rotation_deg,
+        extent_x = opts.extent_x_km * 1000.0,
+        extent_y = opts.extent_y_km * 1000.0,
+    )
+    anim_origin_iso = isempty(strip(opts.wind_time_iso)) ? nothing : opts.wind_time_iso
 
     mkpath(dirname(anim_file_path))
     if opts.anim_variable == :dashboard
@@ -1924,7 +2034,9 @@ function render_hydrodynamic_animation_if_requested(
             show_trajectories = false,
             domain_lon = opts.domain_lon,
             domain_lat = opts.domain_lat,
-            coastline = coastline_rings
+            coastline = coastline_rings,
+            projection = anim_proj,
+            time_origin_iso = anim_origin_iso
         )
     else
         println("Rendering hydrodynamic $(opts.anim_variable) field -> $(anim_file_path)...")
@@ -1939,7 +2051,9 @@ function render_hydrodynamic_animation_if_requested(
             show_trajectories = false,
             domain_lon = opts.domain_lon,
             domain_lat = opts.domain_lat,
-            coastline = coastline_rings
+            coastline = coastline_rings,
+            projection = anim_proj,
+            time_origin_iso = anim_origin_iso
         )
     end
     println("Hydrodynamic animation saved to: $(anim_file_path)")
