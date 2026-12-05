@@ -1,0 +1,263 @@
+---
+title: "Hydrodynamic Model and Numerical Implementation"
+header: "Choi - TethysFlow Hydrodynamic Model"
+date: \today
+journal: 'biorxiv'
+author:
+- name: Jae S. Choi
+  email: choi.jae.seok@gmail.com
+  orcid: 0000-0003-3632-5723
+affiliation:
+- number: 1
+  name: Bedford Institute of Oceanography, Fisheries and Oceans Canada
+keyword: |
+	Keywords - Regional ocean circulation, Scotian Shelf, Oceananigans.jl, Hydrostatic primitive equations, Immersed boundary, Open-boundary sponge, Tidal forcing
+abstract: |
+	This document presents the conceptual architecture, physical formulation, numerical discretization, forcing design, and diagnostic assessment framework of the TethysFlow regional hydrodynamic circulation model, configured for the Scotian Shelf, southern Gulf of St. Lawrence, and southwestern Newfoundland continental margin. Built in Julia on the Oceananigans.jl GPU-accelerated hydrostatic finite-volume dynamical core and paired with the Tethys geospatial data layer, the model integrates the three-dimensional Boussinesq primitive equations at 2.0 km horizontal resolution on a shelf-aligned Lambert Conformal Conic grid with 32 stretched z-levels extending to 500 m depth. The model structure is presented first in plain operational terms—separating state variables, external forcing, and the time-step cycle—followed by the governing equations, preliminary spin-up diagnostics, a sketch of anticipated circulation and water-mass results, and an explicit evaluation of physical assumptions, structural weaknesses, and practical implications for oceanographic and ecological applications.
+unnumberedsections: true
+citeproc: true
+citeproc-method: biblatex
+biblatex: true
+biblio-style: authoryear
+biblatexoptions: |
+ \usepackage[authordate, maxcitenames=1, uniquename=mininit, backend=biber, natbib]{biblatex-chicago}
+csl: media/chicago-author-date.csl
+bibliography: references.bib
+documentclass: paper
+papersize: letterpaper
+fontsize: 11pt
+output:
+	pdf_document:
+    html_document:
+        css: media/default.css
+        self_contained: no
+---
+
+# Introduction
+
+Shelf circulation along the northwestern Atlantic continental margin—spanning the southwestern Newfoundland shelf, the southern Gulf of St. Lawrence, the Laurentian Channel, and the Scotian Shelf—governs regional heat and freshwater budgets, benthic thermal habitat, and the transport of planktonic and larval stages [@Smith_Schwing_1991; @Loder_et_al_1998]. The region sits at the confluence of two contrasting water masses: cold, relatively fresh subpolar waters exiting the Gulf of St. Lawrence through Cabot Strait and warm, saline Slope Water encroaching from the continental slope through deep cross-shelf channels and gullies [@Petrie_Drinkwater_1993; @Hannah_et_al_2001]. Beneath a seasonally varying surface mixed layer, a Cold Intermediate Layer (CIL; roughly $30\text{–}100\ \text{m}$) insulates cold mid-depth waters from summer surface heating, while warmer Slope Water occupies deep shelf basins such as Emerald and LaHave Basins and the $450\text{–}500\ \text{m}$ thalweg of the Laurentian Channel [@Brickman_et_al_2018]. Superimposed on this baroclinic structure are strong semidiurnal barotropic tides whose dissipation over shallow offshore banks (Sable, Banquereau, and Browns Banks) drives localized vertical mixing fronts [@Simpson_Hunter_1974; @Hannah_et_al_2001].
+
+Global ocean reanalyses such as `GLORYS12V1` at $1/12^\circ$ ($\approx 6\text{–}9\ \text{km}$ at mid-latitudes) [@Lellouche_et_al_2021] capture large-scale boundary water masses and low-frequency offshore forcing, yet they under-resolve narrow coastal currents, steep bank flanks, shelf-break bathymetric steps, and sub-mesoscale topographic steering. Conversely, legacy regional ocean models compiled in Fortran often impose substantial operational overhead when coupling geospatial data ingestion, automated provenance tracking, GPU acceleration, and downstream ecological or Lagrangian transport workflows.
+
+To address both physical resolution and workflow reproducibility, regional shelf circulation is modeled here with `TethysFlow`, a Julia [@Bezanson_et_al_2017] circulation engine built on the `Oceananigans.jl` GPU-accelerated hydrostatic finite-volume dynamical core [@Ramadhan_et_al_2020] and paired with the `Tethys` geospatial data layer. Rather than treating data acquisition, coordinate reprojection, hydrodynamic integration, and output persistence as ad-hoc external scripts, `TethysFlow` organizes the modeling workflow into deterministic, provenance-tracked segments backed by a shared Lakehouse store. The configuration documented here resolves the three-dimensional seasonal circulation, bottom thermal regime, and tidal mixing structure of the Scotian Shelf and adjacent margins at $2.0\ \text{km}$ horizontal resolution on commodity GPU hardware, producing self-describing four-dimensional flow fields suitable for benthic habitat analysis and offline Lagrangian particle tracking.
+
+# Methods
+
+## Conceptual Overview and Model Structure
+
+At its simplest, `TethysFlow` represents the coastal ocean as a three-dimensional box of seawater bounded below by real seafloor topography, above by a moving sea surface forced by atmospheric winds and heat exchange, and along its four open sides by external ocean currents, tides, temperature, and salinity. The workflow separates data preparation, physics integration, and output translation into five sequential stages:
+
+```text
+  [1. External Data & Projection (Tethys)]
+       CHS/ETOPO bathymetry + ERA5 hourly weather + GLORYS12V1 monthly ocean + TPXO9 tides
+                                      |
+                                      v
+  [2. Computational Box & Immersed Seabed]
+       Rotated 2 km Lambert grid (576 x 448 x 32 cells, 0 to 500 m depth)
+       Solid seafloor cells embedded directly inside the Cartesian box
+                                      |
+                                      v
+  [3. Hydrostatic Ocean Dynamical Core (Oceananigans.jl on GPU)]
+       Prognostic state: horizontal flow (u, v), sea level (eta), T, S, turbulence (e)
+       Diagnostic state: vertical flow (w), density (TEOS-10), vertical mixing (CATKE)
+                                      |
+                                      v
+  [4. Boundary Controls & Adaptive Time Stepper]
+       4-edge radiation + 50 km quadratic sponge + boundary-only M2/S2/N2 tides
+       Adaptive dt guarded by 3D advective, seabed-drag, and 2D gravity-wave CFL
+                                      |
+                                      v
+  [5. Archiving & Geographic Reprojection]
+       5-day JLD2 restart checkpoints; 3-hourly Zarr snapshots masked on native grid,
+       rotated back to true East/North, and reprojected onto regular (lon, lat) axes
+```
+
+Every physical variable in the dynamical core is either *prognostic* (stepped forward in time from its governing conservation law) or *diagnostic* (recomputed algebraically at each step from the prognostic state). Variables are arranged on a staggered Arakawa C-grid so mass and tracer fluxes across cell walls remain locally conservative (Table 1).
+
+| Variable | Symbol | Role | Grid Location | Physical Meaning & Units |
+|:---|:---|:---|:---|:---|
+| Along-shelf velocity | $u$ | Prognostic | $x$-faces | Horizontal flow along rotated shelf axis ($\text{m s}^{-1}$) |
+| Cross-shelf velocity | $v$ | Prognostic | $y$-faces | Horizontal flow across shelf / shelf break ($\text{m s}^{-1}$) |
+| Vertical velocity | $w$ | Diagnostic | $z$-faces | Upward/downward flow from incompressibility ($\text{m s}^{-1}$) |
+| Free-surface height | $\eta$ | Prognostic (substepped) | Surface centers | Sea-surface displacement driving barotropic pressure ($\text{m}$) |
+| Temperature | $T$ | Prognostic | Cell centers | Water temperature evolving under advection, mixing, air-sea flux ($^\circ\text{C}$) |
+| Salinity | $S$ | Prognostic | Cell centers | Practical salinity evolving under advection, mixing, boundary inflow ($\text{PSU}$) |
+| Turbulent kinetic energy | $e$ | Prognostic | Cell centers | Subgrid vertical turbulence intensity for `CATKE` ($\text{m}^2\,\text{s}^{-2}$) |
+| Seawater density | $\rho$ | Diagnostic | Cell centers | Nonlinear TEOS-10 density $\rho(T, S, z)$ ($\text{kg m}^{-3}$) |
+
+: Table 1. Core prognostic and diagnostic state variables of the `TethysFlow` hydrodynamic model.
+
+In operational terms, one baroclinic time step $\Delta t$ executes five sequential actions:
+
+1. **Evaluate external forcing**: Sample hourly ERA5 surface wind stress and compute net air-sea heat flux interactively against the current surface temperature $T_s$; evaluate the instantaneous boundary tidal velocity from `M2`, `S2`, and `N2` harmonics; and apply daily-blended `GLORYS12V1` target profiles inside the lateral sponge band.
+2. **Advance fast surface gravity waves**: Subcycle the depth-integrated barotropic flow and sea-surface height $\eta$ over $45$ short explicit substeps so fast gravity waves ($\approx 70\ \text{m s}^{-1}$ in $500\ \text{m}$ water) remain stable without forcing the entire three-dimensional model to take tiny time steps.
+3. **Compute three-dimensional tendencies**: Calculate hydrostatic pressure gradients from TEOS-10 density, rotated Coriolis deflection, fifth-order `WENO` advection of momentum and tracers, vertical turbulent mixing via `CATKE`, horizontal scalar diffusion, quadratic seabed friction, and open-boundary relaxation.
+4. **Update prognostic fields and diagnose vertical motion**: Advance $(u, v, T, S, e)$ forward by $\Delta t$ using a quasi-second-order Adams–Bashforth scheme, then integrate horizontal divergence upward from the seafloor to obtain $w$.
+5. **Adapt $\Delta t$ and persist output**: Recompute the next $\Delta t$ from the three numerical stability bounds (advection, seabed drag, and two-dimensional barotropic wave speed), check for numerical divergence, and write Zarr snapshots or JLD2 checkpoints on schedule.
+
+## Domain, Coordinate Architecture, and Bathymetry
+
+The computational framework supports both spherical geographic coordinates (`LatitudeLongitudeGrid`) and projected planar Cartesian coordinates (`RectilinearGrid` using Lambert Conformal Conic, UTM, Mercator, or local tangent-plane projections). For the Scotian Shelf production configuration (`configs/scotian_shelf.toml`), a rotated Lambert Conformal Conic projection [@Snyder_1987] is adopted, centered at $61.5^\circ\text{W}$, $45.95^\circ\text{N}$ with standard parallels at $42.5^\circ\text{N}$ and $48.5^\circ\text{N}$ and rotated $\theta_r = 24.5^\circ$ counter-clockwise from east. Aligning the computational $x$-axis with the northeast–southwest strike of the Nova Scotia coastline and the $200\ \text{m}$ shelf break reduces cross-grid numerical diffusion along the equatorward Nova Scotia Current [@Hannah_et_al_2001], simplifies along-shelf and cross-shelf section analysis, and minimizes inactive inland cells.
+
+The horizontal domain spans $L_x = 1152.0\ \text{km}$ along-shelf by $L_y = 896.0\ \text{km}$ cross-shelf at an isotropic horizontal grid spacing of $\Delta x = \Delta y = 2.0\ \text{km}$ ($N_x \times N_y = 576 \times 448$ interior cells; Table 2). Both horizontal dimensions are divisible by $64$ to maintain regular GPU thread-block tiling. The inverse-projected footprint covers approximately $40.06^\circ\text{–}51.67^\circ\text{N}$ and $70.88^\circ\text{–}52.61^\circ\text{W}$, encompassing the entire Scotian Shelf, the southern Gulf of St. Lawrence, Cabot Strait, the Laurentian Channel, and the southwestern Newfoundland shelf (St. Pierre, Green, and Whale Banks). External forcing and boundary datasets are ingested over an enclosing geographic envelope of $[-72.0^\circ, -51.5^\circ]\text{E} \times [39.0^\circ, 52.5^\circ]\text{N}$ so that every inverse-projected model cell falls inside the source data bounds.
+
+Vertical discretization employs $N_z = 32$ stretched $z$-levels bounded by $33$ cell interfaces extending from $z = 0.0\ \text{m}$ to $z = -500.0\ \text{m}$:
+
+$$z_f = -\{0, 3, 6.5, 10.5, 15, 20, 25.5, 31.5, 38.5, 46.5, 55.5, 66, 78, 91.5, 107, 125, \dots, 400, 430, 463, 500\}\ \text{m}.$$
+
+Layer thicknesses are refined to $3.0\text{–}5.0\ \text{m}$ in the upper $20\ \text{m}$ to resolve diurnal mixed-layer dynamics and wind-driven Ekman shear, expand smoothly through the seasonal pycnocline and CIL ($30\text{–}100\ \text{m}$), maintain $18\text{–}20\ \text{m}$ spacing across shelf basins ($125\text{–}400\ \text{m}$), and reach $30\text{–}37\ \text{m}$ down to $500\ \text{m}$ so the full depth of the Laurentian Channel thalweg is represented without artificial truncation.
+
+Seafloor topography is constructed from Canadian Hydrographic Service 15-arc-second Northwest Atlantic soundings (`nwa_bathymetry`), gridded onto a $1/60^\circ$ ($\approx 1.85\ \text{km}$) intermediate raster with isolated marine-void interpolation, or from global ETOPO2022 relief [@NOAA_NCEI_2022] where regional soundings are absent. Non-finite land cells are mapped to $0.0\ \text{m}$ prior to bilinear regridding onto interior cell centers. The regridded bathymetry is conditioned by enforcing a minimum wet coastal depth of $10.0\ \text{m}$ to prevent drying-cliff singularities, applying four passes of Laplacian smoothing ($\alpha = 0.5$) to suppress grid-scale topographic steps while preserving bank and channel relief, and masking the hypertidal upper Bay of Fundy as solid land so localized shallow-water resonances do not dictate the global time step. The conditioned seabed elevation $z_b(x, y)$ is embedded into the dynamical core as a `GridFittedBottom` immersed boundary (`ImmersedBoundaryGrid`) [@Marshall_et_al_1997; @Ramadhan_et_al_2020].
+
+| Parameter | Symbol / Key | Scotian Shelf Value |
+|:---|:---|:---|
+| Map projection | `crs` | Rotated Lambert Conformal Conic ($\phi_1 = 42.5^\circ$, $\phi_2 = 48.5^\circ$) |
+| Projection center & rotation | `lon_center`, `lat_center`, `rotation_deg` | $61.5^\circ\text{W}$, $45.95^\circ\text{N}$, $24.5^\circ$ CCW |
+| Horizontal extent & resolution | $L_x \times L_y$, $\Delta x = \Delta y$ | $1152\ \text{km} \times 896\ \text{km}$, $2.0\ \text{km}$ ($576 \times 448$) |
+| Vertical discretization | $N_z$, $z \in [z_{\min}, 0]$ | $32$ levels ($33$ faces), $[-500, 0]\ \text{m}$, $\Delta z \in [3.0, 37.0]\ \text{m}$ |
+| Horizontal viscosity & diffusivity | $\nu_h$, $\kappa_h$ | $200.0\ \text{m}^2\,\text{s}^{-1}$, $25.0\ \text{m}^2\,\text{s}^{-1}$ |
+| Vertical turbulence closure | `turbulence_closure` | Prognostic NEMO/CATKE TKE (`nemotke`) |
+| Quadratic seabed drag | $c_d$ | $2.5 \times 10^{-3}$ |
+| Open-boundary sponge | $L_s$, $\tau_{\text{relax}}$ | $50.0\ \text{km}$ (all four edges), $3600\ \text{s}$ |
+| Tidal constituents | `tidal_constituents` | `M2`, `S2`, `N2` (TPXO9, boundary-only) |
+| Adaptive step bounds | $[\Delta t_{\min}, \Delta t_{\max}]$, `target_cfl`, `target_wave_cfl` | $[5.0, 600.0]\ \text{s}$, $0.55$, $0.70$ (2D substep) |
+| Integration & spin-up | `sim_duration_hours`, `spinup_hours` | $12408\ \text{h}$ ($517\ \text{d}$), $744\ \text{h}$ ($31\ \text{d}$ Dec 2019) |
+| Output & checkpoint cadence | `output_schedule_seconds`, `checkpoint_schedule_seconds` | $10800\ \text{s}$ ($3\ \text{h}$), $432000\ \text{s}$ ($5\ \text{d}$) |
+
+: Table 2. Summary of geometric, physical, forcing, and numerical parameters for the Scotian Shelf production configuration (`configs/scotian_shelf.toml`).
+
+## Governing Equations and Subgrid Parameterizations
+
+The model integrates the three-dimensional Boussinesq hydrostatic primitive equations [@Marshall_et_al_1997; @Ramadhan_et_al_2020] for horizontal velocity $\mathbf{u}_h = (u, v)$, diagnostic vertical velocity $w$, free-surface displacement $\eta$, potential temperature $T$, and salinity $S$:
+
+$$\frac{\partial \mathbf{u}_h}{\partial t} + (\mathbf{u} \cdot \nabla)\mathbf{u}_h + f\,\hat{\mathbf{k}} \times \mathbf{u}_h = -\frac{1}{\rho_0}\nabla_h p_{\text{hyd}} - g\nabla_h \eta + \nabla_h \cdot (\nu_h \nabla_h \mathbf{u}_h) + \frac{\partial}{\partial z}\left(\nu_v \frac{\partial \mathbf{u}_h}{\partial z}\right) + \mathcal{F}_{\mathbf{u}},$$
+
+$$\frac{\partial p_{\text{hyd}}}{\partial z} = -\rho(T, S, z)\,g, \qquad \nabla_h \cdot \mathbf{u}_h + \frac{\partial w}{\partial z} = 0,$$
+
+$$\frac{\partial C}{\partial t} + \nabla \cdot (\mathbf{u}\,C) = \nabla_h \cdot (\kappa_h \nabla_h C) + \frac{\partial}{\partial z}\left(\kappa_v \frac{\partial C}{\partial z}\right) + \mathcal{F}_C, \qquad C \in \{T, S\},$$
+
+where $\rho_0 = 1025.0\ \text{kg m}^{-3}$ is the reference Boussinesq density, $g = 9.80665\ \text{m s}^{-2}$ is gravitational acceleration, $p_{\text{hyd}}$ is hydrostatic pressure anomaly, $\nu_h$ and $\kappa_h$ are horizontal eddy viscosity and diffusivity, $\nu_v$ and $\kappa_v$ are vertical eddy viscosity and diffusivity, and $\mathcal{F}_{\mathbf{u}}, \mathcal{F}_C$ denote lateral sponge and tidal relaxation tendencies. Seawater density $\rho(T, S, z)$ is computed via the 55-term nonlinear TEOS-10 polynomial equation of state [@IOC_2010; @Roquet_et_al_2015]. Momentum and active tracers are advected using fifth-order weighted essentially non-oscillatory (`WENO`) schemes [@Jiang_Shu_1996] to preserve frontal and pycnocline gradients without dispersive ringing.
+
+Coriolis acceleration is represented by `HydrostaticSphericalCoriolis` on geographic grids and by a rotated beta-plane (`ProjectedBetaPlane`) on projected planar grids. Because the computational axes are rotated by the local grid convergence angle $\theta_g$ relative to geographic east and north, the Coriolis parameter varies linearly along true geographic north as
+
+$$f(x, y) = f_0 + \beta\left[-(x - x_0)\sin\theta_g + (y - y_0)\cos\theta_g\right],$$
+
+where $f_0 = 2\Omega\sin\phi_0$, $\beta = 2\Omega\cos\phi_0 / R_E$, $\Omega$ is Earth's rotation rate, $R_E$ is Earth's mean radius, and $(x_0, y_0)$ is the domain reference point at latitude $\phi_0 = 45.95^\circ\text{N}$. Retaining the rotation angle in $f(x, y)$ prevents spurious tilting of planetary vorticity gradients across the $1152\ \text{km}$ shelf domain.
+
+Fast barotropic gravity waves are separated from slower baroclinic motions via a `SplitExplicitFreeSurface` solver [@Shchepetkin_McWilliams_2005; @Ramadhan_et_al_2020] configured with $45$ barotropic substeps per baroclinic step. Subgrid-scale vertical mixing is parameterized by `CATKEVerticalDiffusivity`, a one-equation prognostic turbulent kinetic energy (`TKE`) closure descended from the NEMO formulation [@Gaspar_et_al_1990], which evolves a prognostic TKE tracer $e$ forced by surface wind stress, buoyancy flux, vertical shear production, and dissipation to diagnose $\nu_v$ and $\kappa_v$ dynamically; convective adjustment, Smagorinsky–Lilly [@Smagorinsky_1963], and anisotropic minimum dissipation closures remain selectable alternatives. Horizontal dissipation uses `HorizontalScalarDiffusivity` with $\nu_h = 200.0\ \text{m}^2\,\text{s}^{-1}$ and $\kappa_h = 25.0\ \text{m}^2\,\text{s}^{-1}$, chosen to damp grid-scale noise over steep shelf-break bathymetry without overly smearing mesoscale eddies or inducing excessive cross-isobath $z$-level diapycnal warming. Seabed friction is enforced on both the flat bottom and all immersed seabed faces using a quadratic `BulkDrag` boundary condition with dimensionless drag coefficient $c_d = 2.5 \times 10^{-3}$.
+
+## Surface and Lateral Boundary Forcing
+
+Surface meteorological forcing is acquired from hourly ERA5 reanalysis fields [@Hersbach_et_al_2020] via Open-Meteo over a regional $4 \times 3$ spatial lattice covering the domain envelope. Ten-meter winds $(u_{10}, v_{10})$ are converted to kinematic surface momentum stress $(\tau_x, \tau_y)$ using the wind-speed-dependent drag formulation of Large and Pond [-@Large_Pond_1981] (with Garratt [-@Garratt_1977] drag physics noted as a classical reference). Vector stress components are rotated at every geographic node into the projected model-grid axes and persisted to a run-local sidecar before model assembly.
+
+To resolve regional meteorological gradients between the colder northern Gulf of St. Lawrence and warmer southern Slope Water without exceeding GPU kernel memory limits, hourly wind stress and bulk thermodynamic inputs ($2\ \text{m}$ air temperature $T_a$, surface pressure $p_s$, relative humidity $r_h$, cloud fraction $c_f$, all-sky downwelling shortwave radiation $Q_{\text{sw}}^{\downarrow}$, and kinematic stress magnitude $|\boldsymbol{\tau}|$) are bilinearly regridded onto a compact $16 \times 12 \times n_t$ `Float32` model-coordinate lattice. Surface net heat flux $Q_{\text{net}}(x, y, t, T_s)$ ($\text{W m}^{-2}$, downward positive) is evaluated interactively against the model's prognostic sea-surface temperature $T_s$ following standard bulk radiative and aerodynamic formulas [@Fairall_et_al_2003]:
+
+$$Q_{\text{net}} = (1 - \alpha)\,Q_{\text{sw}}^{\downarrow} - Q_{\text{lw}}^{\text{net}}(T_s, T_a, e_a, c_f) - Q_{\text{sens}}(T_s, T_a, U_{10}) - Q_{\text{lat}}(T_s, q_a, U_{10}),$$
+
+where $\alpha = 0.06$ is sea-surface albedo, $e_a$ and $q_a$ are near-surface vapor pressure and specific humidity, and $U_{10}$ is inverted consistently from $|\boldsymbol{\tau}|$. Because ERA5 `sw_down` is already an all-sky surface irradiance incorporating atmospheric cloud attenuation, no secondary cloud-attenuation factor is applied to $Q_{\text{sw}}^{\downarrow}$. Sea-surface temperature restoring toward a fixed reference [@Haney_1971] is supported as an optional parameter but disabled (`sst_damping_coefficient = 0.0`) in the production configuration so surface temperature evolves freely under spatially resolved air-sea fluxes.
+
+All four open lateral margins (`east`, `west`, `south`, `north`) are constrained by a dual mechanism combining `PerturbationAdvection` open-boundary conditions [@Blayo_Debreu_2005] (`NormalFlowBoundaryCondition` on normal velocity and `ValueBoundaryCondition` on $T, S$) with a $50\ \text{km}$ quadratic lateral sponge layer (`buffer_km = 50.0`). Within the sponge band, each prognostic variable $\psi \in \{u, v, T, S\}$ receives the tendency
+
+$$\mathcal{F}_\psi = -\frac{\gamma(x, y)}{\tau_{\text{relax}}}\left(\psi - \psi_{\text{target}}\right),$$
+
+where $\tau_{\text{relax}} = 3600\ \text{s}$ and the non-dimensional weight $\gamma = \max(\gamma_e, \gamma_w, \gamma_n, \gamma_s) \in [0, 1]$ increases quadratically from $0$ at the inner sponge edge to $1$ at each active outer boundary. Boundary target fields ($T, S, u, v$) are derived from 12-month `GLORYS12V1` $1/12^\circ$ monthly-mean (`P1M-m`) reanalysis fields [@Lellouche_et_al_2021] for the post-spin-up target year (`2020`), anchored to mid-month water masses and linearly blended in time at daily intervals. Prior to vertical extrapolation onto deep levels, missing coastal `GLORYS` cells adjacent to land masks are flood-filled horizontally (30 passes for $T, S$; 2 passes for $u, v$) so nearshore water masses inherit local coastal properties rather than domain-mean offshore Slope Water. When astronomical tides are enabled, the velocity open-boundary inflow timescale is softened to $\max(\tau_{\text{relax}}, 10800\ \text{s})$ so incoming barotropic tidal waves are not overly damped at the domain perimeter. Keyless World Ocean Atlas 2023 (`WOA23`) climatology [@Reagan_et_al_2024] remains available when `GLORYS` credentials are absent.
+
+## Tidal Forcing and Free-Surface Dynamics
+
+Astronomical tidal forcing is constructed from harmonic barotropic velocity constituents (`M2`, `S2`, and `N2` in the Scotian Shelf run) extracted from the TPXO9-Atlas global inverse tidal solution [@Egbert_Erofeeva_2002]. Complex velocity amplitudes $(u_{\text{Re}}, u_{\text{Im}}, v_{\text{Re}}, v_{\text{Im}})$ are resampled onto a model-coordinate coefficient lattice, rotated into projected grid axes, and adjusted by astronomical equilibrium arguments $V_0$ and nodal factors $(f, u)$ referenced to the simulation epoch (`2019-12-01T00:00:00Z`) [@Pugh_Woodworth_2014]. At each evaluation, the target tidal velocity component is reconstructed in real form as
+
+$$u_{\text{tide}}(x, y, t) = \sum_{k=1}^{N_c} \left[u_{\text{Re}, k}(x, y)\cos(\omega_k t) + u_{\text{Im}, k}(x, y)\sin(\omega_k t)\right],$$
+
+with an analogous expression for $v_{\text{tide}}$ and constituent angular frequencies $\omega_k$ ($\text{rad s}^{-1}$).
+
+Applying barotropic tidal velocity relaxation across the full domain interior over steep shelf-break topography ($\nabla H \gg 0$) imposes artificial horizontal volume-flux divergences and large diagnostic vertical velocities $w = -\int_{-H}^z \nabla_h \cdot \mathbf{u}_h\,dz$. Tidal relaxation is therefore restricted to the open-boundary sponge zone (`tidal_placement = "boundary"`), allowing barotropic tidal waves to enter at the margins and propagate freely across shelf banks and basins under the shallow-water momentum balance. Inside the sponge band, the tidal forcing tendency is algebraically combined with the background velocity sponge so that the net damping rate does not double-count relaxation toward the mean inflow. To characterize the expected transition between tidally mixed shallow banks and thermally stratified shelf basins, the model reports the Simpson–Hunter stratification parameter [@Simpson_Hunter_1974],
+
+$$\chi = \log_{10}\!\left(\frac{h}{U^3}\right),$$
+
+where $h$ is local water depth ($\text{m}$) and $U$ is tidal current amplitude ($\text{m s}^{-1}$), with $\chi < 1.5$ indicating tidally well-mixed water columns and $\chi > 2.0$ indicating seasonal thermal stratification.
+
+## Time Integration, Stability Control, GPU Architecture, and Persistence
+
+Prognostic equations are advanced with a quasi-second-order Adams–Bashforth (`QuasiAdamsBashforth2`) time stepper under an adaptive step controller bounded by $\Delta t \in [5.0, 600.0]\ \text{s}$. At each iteration, $\Delta t$ is governed by three explicit stability constraints:
+
+- **Three-dimensional advective Courant number**:
+  $$\text{CFL}_{\text{adv}} = \max\!\left(\frac{|u|_{\max}\Delta t}{\Delta x},\ \frac{|v|_{\max}\Delta t}{\Delta y},\ \max_{k=1..N_z}\frac{\max(|w|_k, |w|_{k+1})\Delta t}{\Delta z_k}\right) \le C_{\text{target}},$$
+  with $C_{\text{target}} = 0.55$.
+- **Layer-resolved quadratic seabed-drag stability**:
+  $$\text{CFL}_{\text{drag}} = \max_{k \in \mathcal{K}_{\text{bed}}}\left(\frac{c_d\,|\mathbf{u}_h|_{\max, k}\,\Delta t}{\Delta z_k}\right), \qquad \frac{1}{2}\,\text{CFL}_{\text{drag}} \le C_{\text{target}},$$
+  where $\mathcal{K}_{\text{bed}}$ is the set of vertical levels containing at least one active seabed or immersed-bottom face. Pairing each seabed-bearing level's horizontal speed with its own thickness $\Delta z_k$ avoids spurious step collapse caused by pairing wind-driven surface jets against the thin $3.0\ \text{m}$ surface layer where seabed drag does not act.
+- **Two-dimensional split-explicit barotropic gravity-wave substep CFL**:
+  $$\text{CFL}_{\text{wave}, 2\text{D}} = \sqrt{g H_{\max}}\,\left(\Delta t \cdot f_{\text{sub}}\right)\sqrt{\frac{1}{\Delta x^2} + \frac{1}{\Delta y^2}} \le C_{\text{wave}},$$
+  where $H_{\max} = 500\ \text{m}$ is the maximum domain depth, $f_{\text{sub}}$ is the `SplitExplicitFreeSurface` substepper's actual `fractional_step_size` ($f_{\text{sub}} \approx 0.04404$ for $45$ substeps), and $C_{\text{wave}} = 0.70 < 1.0$. Using $f_{\text{sub}}$ and the two-dimensional diagonal metric $\sqrt{\Delta x^{-2} + \Delta y^{-2}}$ rather than the one-dimensional reciprocal of averaging-weight count prevents barotropic substep blowups during early spin-up when advective velocities are small.
+
+To fit the $(576, 448, 32)$ `Float64` prognostic state within a $6\ \text{GiB}$ workstation GPU (`NVIDIA RTX 1000 Ada`), several device-memory and kernel-parameter optimizations are enforced: the four three-dimensional lateral sponge target fields ($u, v, T, S$) and the Bay of Fundy tidal mask are stored in `Float32` and staged via host buffers; the six spatiotemporal bulk-flux forcing arrays are packed into a single contiguous $(6, 16, 12, n_t)$ `Float32` device array; each `TidalVelocityField` carries only its own velocity component's harmonic tuples ($2.4\ \text{KB}$ combined across $u$ and $v$); and explicit host garbage collection plus CUDA pool reclamation (`reclaim_gpu_memory!`) runs across segment boundaries and immediately prior to time integration.
+
+The production simulation integrates $548\ \text{days}$ total: a $31$-day ($744\ \text{h}$) December 2019 spin-up followed by $517\ \text{days}$ (`2020-01-01` through `2021-05-01`) of archived output. Full restart checkpoints are serialized every $5\ \text{days}$ ($432000\ \text{s}$) in JLD2 format for fault-tolerant continuation (`auto_restart = true`). Prognostic fields ($u, v, w, T, S$) are archived every $3\ \text{hours}$ ($10800\ \text{s}$) down to $500\ \text{m}$ into Blosc+Zstd compressed, 12-bit mantissa-rounded Zarr stores with multi-step temporal chunk buffering. On projected runs, immersed solid-seabed cells are masked to `NaN` on the native computational grid *prior* to bilinear geographic reprojection—with bilinear weights renormalized across finite wet corners—so zero-valued solid-land cells never bleed artificially cold or stagnant values into adjacent bottom water. Horizontal velocity vectors are rotated back to true geographic East and North via the local meridian convergence angle before persistence.
+
+# Results (Sketch)
+
+*Note: The full 517-day Scotian Shelf production integration is currently underway; this section summarizes verified spin-up telemetry and defines the diagnostic structure to be populated with quantitative skill metrics upon run completion.*
+
+## Numerical Stability, Time-Stepping, and Computational Performance
+
+- **GPU memory and throughput**: On a `6.0 GiB` (`6.44 GB`) NVIDIA RTX 1000 Ada GPU, model assembly on the $(576, 448, 32)$ grid leaves `2.47 GB` of free device memory entering `run!` (`2.07 GB` free after initial kernel compilation and stepping). After initial JIT compilation ($\approx 30\ \text{s}$), sustained integration proceeds at $\approx 1.0\text{–}1.3\ \text{s}$ per baroclinic iteration.
+- **Adaptive step behavior**: During initial adjustment from rest, $\Delta t$ ramps smoothly from $3.0\ \text{s}$ to the two-dimensional barotropic gravity-wave cap ($\Delta t = 321.0\ \text{s}$ at $C_{\text{wave}} = 0.70$, iterations $6\text{–}12$) without triggering barotropic instabilities or non-finite TEOS-10 density evaluations. Once baroclinic and boundary currents spin up, vertical advective CFL governs $\Delta t \approx 220\text{–}315\ \text{s}$ ($C_{\text{adv}} \approx 0.48\text{–}0.56$), while free-surface displacement ($\eta \in [-0.59, 0.28]\ \text{m}$), temperature ($T \in [-1.32, 20.66]\ ^\circ\text{C}$), and salinity ($S \in [0, 36.27]\ \text{PSU}$) remain bounded.
+- **Planned full-run diagnostics**: Time series of domain-wide kinetic energy, volume-averaged $T$ and $S$ drift across the $31$-day spin-up and $517$-day archive, adaptive $\Delta t$ distribution, and checkpoint/restart continuity checks.
+
+## Regional Circulation and Transport Structure
+
+- **Coastal and shelf-break pathways**: Evaluation of seasonal mean and synoptic depth-averaged currents along the rotated along-shelf axis, targeting the equatorward Nova Scotia Current along the inner shelf, outflow from the southern Gulf of St. Lawrence through Cabot Strait, and the shelf-break jet separating shelf waters from the offshore Slope Water front [@Smith_Schwing_1991; @Hannah_et_al_2001].
+- **Topographic steering and bank retention**: Assessment of partial anticyclonic circulation cells around major offshore banks (Browns, Sable, Banquereau, and St. Pierre Banks) and deep inflow/recirculation within the Laurentian Channel and Emerald/LaHave Basins.
+- **Quantitative transport benchmarks (to be populated)**: Seasonal volume transport ($\text{Sv}$) across Cabot Strait, the Halifax Line, and the shelf break compared against published observational estimates [@Loder_et_al_1998; @Hannah_et_al_2001].
+
+## Water-Mass Structure and Seasonal Thermal Evolution
+
+- **Three-layer vertical stratification**: Cross-shelf hydrographic transects (e.g., Halifax and Louisbourg sections) illustrating winter convective homogenization, spring–summer surface warming, preservation of the sub-surface Cold Intermediate Layer ($30\text{–}100\ \text{m}$), and warm, saline deep Slope Water ($> 150\ \text{m}$) penetrating shelf basins and the Laurentian Channel [@Petrie_Drinkwater_1993; @Brickman_et_al_2018].
+- **Benthic thermal regime**: Spatial maps and daily animations of bottom temperature extracted at the deepest wet $z$-level above the immersed seabed, resolving sharp thermal contrasts between cold shallow banks/inner-shelf troughs and warmer deep basins—a direct physical covariate for cold-water benthic species such as snow crab (*Chionoecetes opilio*).
+- **Observational skill metrics (to be populated)**: Bias, root-mean-square error, and seasonal correlation of simulated surface and bottom temperature/salinity against Atlantic Zone Monitoring Program (AZMP) hydrographic sections, DFO multispecies trawl bottom temperatures, and moored thermistors.
+
+## Tidal Propagation and Mixing Fronts
+
+- **Harmonic propagation**: Spatial maps of simulated `M2`, `S2`, and `N2` current ellipses and tidal range across the shelf, verifying unobstructed inward propagation from the open boundaries and amplification over shallow banks.
+- **Tidal mixing regimes**: Diagnostic Simpson–Hunter contrast between shallow offshore banks ($h = 40\ \text{m}$, $U = 1.1\ \text{m s}^{-1}$, $\chi = 1.48$, tidally well-mixed) and deeper shelf basins ($h = 150\ \text{m}$, $U = 0.2\ \text{m s}^{-1}$, $\chi = 4.27$, thermally stratified), linked to simulated vertical eddy diffusivity $\kappa_v$ from the `CATKE` closure.
+
+# Model Assumptions, Weaknesses, and Implications
+
+Every numerical ocean model trades physical generality for computational tractability. Making those simplifications explicit clarifies which physical phenomena are resolved mechanistically, where systematic biases may arise, and how model outputs should be interpreted in downstream oceanographic and ecological analyses (Table 3).
+
+| Model Component | Core Assumption | Structural Weakness | Practical Implication |
+|:---|:---|:---|:---|
+| Hydrostatic & Boussinesq dynamics | Vertical pressure balance ($\partial_z p = -\rho g$) and constant $\rho_0$ in inertia | Cannot resolve non-hydrostatic overturning, internal hydraulic jumps, or steric volume change | Appropriate at $2\ \text{km}$ shelf scales ($H/L \ll 1$); fine-scale bank-edge mixing relies on `CATKE` rather than resolved plumes |
+| $z$-level immersed seabed | Staircase bathymetry (`GridFittedBottom`) with $10\ \text{m}$ minimum depth | Bottom boundary layer averaged over $18\text{–}37\ \text{m}$ in basins/channels; drying flats excluded | Avoids $\sigma$-grid pressure-gradient errors over steep slopes, but smooths thin near-bed thermal gradients and intertidal zones |
+| Horizontal resolution ($2.0\ \text{km}$) | Resolves mesoscale banks, gullies, and shelf-break jets | Under-resolves embayments, narrow coastal straits, and sub-mesoscale fronts ($< 2\ \text{km}$) | Reliable for shelf-wide transport and habitat maps; unsuitable for harbour flushing or fine nearshore retention |
+| Lateral boundaries (`GLORYS12V1` `P1M-m`) | Monthly-mean seasonal water masses blended daily across $50\ \text{km}$ sponges | Filters out synoptic Gulf Stream warm-core rings and episodic offshore eddies | Captures seasonal cycle cleanly, but underestimates event-scale warm Slope Water intrusions [@Brickman_et_al_2018] |
+| Surface weather (`ERA5` $4 \times 3$ lattice) | Smooth regional meteorological gradients; no fixed-target SST restoring | Smooths coastal wind jets and storm cores; unchecked bulk-flux bias can drift over multi-year runs | Preserves natural north–south air-sea gradients without artificial nudging, requiring observational SST validation |
+| Tidal forcing (`M2, S2, N2`, boundary-only) | Semidiurnal barotropic waves enter at edges; upper Bay of Fundy masked | Omits diurnal tides (`K1, O1`), Fundy resonance, and sub-$2\ \text{km}$ internal-tide generation | Stable shelf-wide spring–neap mixing, but western-shelf currents lack full Fundy–Gulf of Maine exchange |
+| Freshwater & sea ice | St. Lawrence runoff implicit in boundary salinity; ice-free surface fluxes | No explicit river-plume buoyancy source or winter sea-ice heat/momentum barrier | May overestimate winter cooling in the southern Gulf of St. Lawrence and under-stratify nearshore spring plumes |
+| Subgrid closures (`CATKE` + constant $\nu_h, \kappa_h$) | One-equation vertical TKE and fixed horizontal scalar diffusion | Parameterized mixing rates are model-dependent proxies rather than first-principles turbulence | CIL erosion rate and cross-shelf-break heat exchange remain sensitive to $(\nu_h, \kappa_h)$ and `CATKE` calibration |
+
+: Table 3. Summary of core physical and numerical assumptions, corresponding structural weaknesses, and operational implications for the Scotian Shelf configuration.
+
+## Implications for Physical and Ecological Interpretation
+
+- **Scope of valid inference**: At $2.0\ \text{km}$ horizontal resolution with `WENO-5` advection, `CATKE` vertical mixing, and `TEOS-10` thermodynamics, `TethysFlow` is well suited to investigating seasonal shelf circulation, topographic steering around offshore banks, three-layer vertical stratification (surface mixed layer, CIL, and deep Slope Water), and regional benthic thermal habitat structure. It should not be treated as a substitute for sub-kilometre nearshore coastal models or coupled sea-ice/estuarine models.
+- **Sensitivity to boundary and air-sea forcing**: Because constant-target Haney SST restoring is disabled, simulated sea-surface and shallow-bank temperatures respond directly to the bulk aerodynamic and radiative flux formulation. Any systematic bias in ERA5 downwelling radiation, cloud cover, or bulk transfer coefficients will accumulate in upper-ocean heat content over multi-season integrations and must be audited against independent satellite SST and AZMP hydrography. Similarly, using monthly-mean `GLORYS12V1` boundaries implies that simulated interannual or event-scale deep-basin warming will lag or attenuate relative to observations during major Gulf Stream warm-core ring impingements.
+- **Vertical coordinate trade-offs near the seabed**: Embedding `GridFittedBottom` bathymetry inside a $z$-level grid eliminates the horizontal pressure-gradient truncation errors common to terrain-following ($\sigma$) models over steep continental slopes, which is advantageous along the $200\text{–}500\ \text{m}$ Scotian Slope and Laurentian Channel walls. The corresponding trade-off is coarser vertical sampling immediately above deep-basin floors ($18\text{–}20\ \text{m}$ at $125\text{–}400\ \text{m}$, $30\text{–}37\ \text{m}$ at $400\text{–}500\ \text{m}$), meaning archived "bottom temperature" represents a layer-averaged near-bed state rather than a centimeter-scale benthic boundary measurement.
+- **Implications for numerical stability and model configuration**: Operational testing confirmed that three numerical design choices materially govern stability and physical realism: (a) evaluating split-explicit barotropic wave CFL with `fractional_step_size` and the two-dimensional diagonal metric $\sqrt{\Delta x^{-2} + \Delta y^{-2}}$ rather than one-dimensional weight counts prevents sudden barotropic blowups; (b) restricting tidal velocity relaxation to the open-boundary sponge zone avoids artificial topographic divergence over steep shelf breaks; and (c) masking immersed solid-seabed cells on the native computational grid prior to NaN-normalized geographic reprojection prevents artificial cold/zero-value bleed into bottom-water diagnostics.
+- **Implications for downstream Lagrangian coupling**: Because `TethysFlow` exports native-masked, geographically reprojected, self-describing Zarr stores with provenance metadata (`resolved_config.toml` and Lakehouse catalog entries), downstream particle-tracking models (e.g., `TethysDrift`) can advect biological stages without handling staggered C-grid offsets, halo indices, or map projections. However, coupled runs must disable analytic tidal superposition in the particle tracker whenever astronomical tides are already resolved in the hydrodynamic store, and trajectories entering the masked upper Bay of Fundy or coastal zones narrower than $2\ \text{km}$ must be interpreted with appropriate spatial caution.
+
+# Conclusions
+
+`TethysFlow` provides a self-contained, GPU-accelerated regional ocean modeling framework in Julia capable of integrating the $2.0\ \text{km}$, 32-level Scotian Shelf–southern Gulf of St. Lawrence–southwestern Newfoundland margin within a $6\ \text{GiB}$ GPU memory budget. Combining a shelf-aligned Lambert Conformal Conic grid with rotated $\beta$-plane Coriolis, $500\ \text{m}$ Laurentian Channel vertical coverage, spatially resolved ERA5 bulk air-sea fluxes, four-edge `GLORYS12V1` radiation/sponge boundaries with coastal flood-filling, boundary-only TPXO9 tidal forcing, exact two-dimensional split-explicit barotropic wave CFL control, and `Float32` sponge/forcing device optimization yields stable, physically consistent integration at $\Delta t \approx 220\text{–}320\ \text{s}$.
+
+Recognizing the model's explicit assumptions—hydrostatic $z$-level dynamics, monthly-mean lateral boundaries, omitted sea ice and explicit river plumes, and masked upper Bay of Fundy geometry—defines a clear roadmap following completion of the 517-day production run:
+
+- quantitative skill assessment against DFO/AZMP hydrographic transects, multispecies trawl bottom-temperature surveys, and current-meter moorings;
+- transition from monthly-mean (`P1M-m`) to daily time-varying `GLORYS` lateral boundaries to capture synoptic Gulf Stream warm-core ring intrusions;
+- incorporation of explicit St. Lawrence freshwater runoff and a winter sea-ice surface-flux mask for the southern Gulf of St. Lawrence; and
+- coupling of the archived 3-hourly velocity and bottom-temperature fields to offline Lagrangian dispersal and benthic habitat models.
+
+# References
+
+::: {#refs}
+:::
