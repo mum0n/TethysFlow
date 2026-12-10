@@ -350,5 +350,41 @@ const TethysFlow = TethysFlow
         mdl_obs.clock.time = 50.0 * 86400.0
         TethysFlow.update_observation_nudging!((model = mdl_obs,))
         @test maximum(Array(interior(obs_built.updater.weight_field))) == 0.0f0
+
+        # 10. Velocity stability watchdog checks both horizontal (5 m/s) and vertical (2 m/s) bounds
+        set!(mdl_obs, u = 0.5, v = 0.5)
+        @test TethysFlow.is_model_velocity_stable(mdl_obs)[1] === true
+        set!(mdl_obs, u = 6.0, v = 0.0)
+        @test TethysFlow.is_model_velocity_stable(mdl_obs)[1] === false
+        set!(mdl_obs, u = 0.2, v = 0.2)
+        interior(mdl_obs.velocities.w) .= 2.5
+        @test TethysFlow.is_model_velocity_stable(mdl_obs)[1] === false
+
+        # 11. Known compass bearing sign convention for rotated projection vector transform
+        proj_rot = TethysFlow.build_projection(
+            projection = "lambert",
+            lon_center = -61.5,
+            lat_center = 45.95,
+            lat_1 = 42.5,
+            lat_2 = 48.5,
+            rotation_deg = 24.5
+        )
+        ug, vg = TethysFlow.rotate_vector_to_grid(proj_rot, 1.0, 0.0, -61.5, 45.95)
+        @test isapprox(ug, cosd(24.5); atol = 1e-3)
+        @test isapprox(vg, -sind(24.5); atol = 1e-3)
+        ue, vn = TethysFlow.rotate_vector_to_geo(proj_rot, ug, vg, -61.5, 45.95)
+        @test isapprox(ue, 1.0; atol = 1e-10)
+        @test isapprox(vn, 0.0; atol = 1e-10)
+
+        # 12. Deterministic cast-level holdout partitioning in _cast_holdout_decision
+        n_casts = 200
+        ho_flags = [
+            TethysFlow._cast_holdout_decision(-61.5 + 0.05 * i, 44.0, Float64(i) * 86400.0, 0.2, 42)
+            for i in 1:n_casts
+        ]
+        # Same station-day cast always maps to identical partition regardless of depth
+        @test TethysFlow._cast_holdout_decision(-61.5, 44.0, 100.0, 0.2, 42) ===
+              TethysFlow._cast_holdout_decision(-61.5, 44.0, 5000.0, 0.2, 42)
+        @test 0.10 <= count(ho_flags) / n_casts <= 0.30
     end
 end

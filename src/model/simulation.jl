@@ -802,20 +802,34 @@ function verify_checkpoint_compatibility(
 end
 
 """
-    is_model_velocity_stable(model; divergence_velocity_limit::Real = 20.0) -> (Bool, Float64)
+    is_model_velocity_stable(
+        model;
+        divergence_velocity_limit::Real = 5.0,
+        vertical_velocity_limit::Real = 2.0
+    ) -> (Bool, Float64)
 
-Inspect current physical velocity fields of the model to ensure velocities remain
-finite and within physical bounds prior to serializing checkpoints.
+Inspect current physical velocity fields `(u, v, w)` of the model to ensure
+velocities remain finite and within physical bounds prior to serializing
+checkpoints or continuing integration.
 """
-function is_model_velocity_stable(model; divergence_velocity_limit::Real = 20.0)
+function is_model_velocity_stable(
+    model;
+    divergence_velocity_limit::Real = 5.0,
+    vertical_velocity_limit::Real = 2.0
+)
     try
         u_int = interior(model.velocities.u)
         v_int = interior(model.velocities.v)
+        w_int = interior(model.velocities.w)
         max_u = maximum(abs, u_int)
         max_v = maximum(abs, v_int)
+        max_w = maximum(abs, w_int)
         spd_max = max(max_u, max_v)
-        
-        is_stable = !(isnan(spd_max) || isinf(spd_max) || spd_max > divergence_velocity_limit)
+
+        is_stable = !(
+            isnan(spd_max) || isinf(spd_max) || spd_max > divergence_velocity_limit ||
+            isnan(max_w) || isinf(max_w) || max_w > vertical_velocity_limit
+        )
         return (is_stable, Float64(spd_max))
     catch err
         @warn "Error evaluating model velocity stability before checkpoint: $(err)"

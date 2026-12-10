@@ -113,16 +113,9 @@ v_inflow = 0.0                # Fallback: zero cross-isobath inflow (m/s)
 # inward dynamically. This avoids the resonance that the uniform analytic
 # body forcing caused (8-13 m/s divergence within 6 hours).
 #
-# TethysDrift (the larval half) superimposes analytic M2/S2 tidal velocity
-# onto the stored hydrodynamic flow field at particle-advection time
-# (TethysDrift/src/biology/larval_behavior.jl:superpose_tidal_velocity).
-# DO NOT enable both ocean-model tide and larval-tracking tide simultaneously
-# unless you intend double-counting.
-#
-# For this Scotian Shelf run, tide is enabled in the ocean model at the boundary
-# only (placement = "boundary"). TethysDrift will add its own analytic
-# tidal velocity at particle time. If you want consistency between the two,
-# disable tide in TethysDrift or set enable_tides = false here.
+# Handover contract: when tides are enabled here (`placement = "boundary"`),
+# downstream larval-tracking consumers (`TethysDrift`) must disable analytic
+# tidal superposition so tidal currents are not double-counted.
 #
 enable_tides = true             # Enable TPXO9 tidal boundary forcing
 tides_source = "tpxo9"          # TPXO9 global tidal atlas (not "analytic")
@@ -162,7 +155,8 @@ horizontal_diffusivity = 5.0     # m^2/s; limit cross-shelf-break z-level diffus
 # 2 km is a multi-week compute job and is better launched as a checkpointed run than
 # held in a single session.
 # sim_duration_hours = 168.0      # 7-day integration: two spring/neap cycles
-sim_duration_hours = 12408.0     # 517 days (Dec 1, 2019 -> May 1, 2021)
+sim_duration_hours = 12408.0     # 517 days of archived output (2020-01-01 -> 2021-06-01) after 31-day Dec 2019 spin-up
+divergence_velocity_limit = 5.0  # Physical horizontal speed watchdog ceiling (m/s)
 sim_dt_seconds = 30.0          # Baseline initial time step in seconds
 min_dt_seconds = 5.0           # Minimum adaptive time step floor (seconds; provides storm surge headroom)
 max_dt_seconds = 600.0         # Maximum adaptive step; exact divisor of 3600s (6 steps) and 10800s (18 steps)

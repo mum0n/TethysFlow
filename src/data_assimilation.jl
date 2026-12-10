@@ -450,6 +450,24 @@ function _parquet_files_for_window(
     return selected
 end
 
+function _cast_holdout_decision(
+    lon::Float64,
+    lat::Float64,
+    t_rel::Float64,
+    holdout_fraction::Float64,
+    seed::Int
+)::Bool
+    holdout_fraction <= 0.0 && return false
+    holdout_fraction >= 1.0 && return true
+    # Deterministic cast/station-day hash so co-located profiles stay together in train or test
+    day_bin = floor(Int64, t_rel / 86400.0)
+    lo_bin = round(Int64, lon * 100.0)
+    la_bin = round(Int64, lat * 100.0)
+    h = hash((lo_bin, la_bin, day_bin, seed))
+    u = Float64(h & UInt64(0x000f_ffff_ffff_ffff)) / Float64(UInt64(0x0010_0000_0000_0000))
+    return u < holdout_fraction
+end
+
 """
     load_observation_store(
         path::AbstractString;
@@ -458,14 +476,21 @@ end
         t_end_sec::Real = Inf,
         lon_range::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
         lat_range::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
-        variable::Symbol = :temperature
+        variable::Symbol = :temperature,
+        holdout_fraction::Real = 0.0,
+        holdout_seed::Int = 42,
+        return_holdout::Bool = false
     ) -> NamedTuple
 
 Load hydrodynamic observations from a year-partitioned Parquet directory
 (`year=YYYY.parquet`), a single `.parquet` file, or a `.csv` file, filtering to
 the focus time span `[t_start_sec, t_end_sec]` relative to `t0` and optional
-spatial bounds `(lon_range, lat_range)`. Returns empty vectors when `path` is
-empty, absent, or contains no valid observations in the requested window.
+spatial bounds `(lon_range, lat_range)`. When `holdout_fraction > 0`, casts
+(grouped by `(0.01° lon, 0.01° lat, day)`) are deterministically partitioned
+into training (`return_holdout = false`) and independent validation
+(`return_holdout = true`) subsets for out-of-sample cross-validation.
+Returns empty vectors when `path` is empty, absent, or contains no valid
+observations in the requested window.
 """
 function load_observation_store(
     path::AbstractString;
@@ -474,8 +499,15 @@ function load_observation_store(
     t_end_sec::Real = Inf,
     lon_range::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
     lat_range::Union{Nothing, Tuple{<:Real, <:Real}} = nothing,
-    variable::Symbol = :temperature
+    variable::Symbol = :temperature,
+    holdout_fraction::Real = 0.0,
+    holdout_seed::Int = 42,
+    return_holdout::Bool = false
 )
+    hf = Float64(holdout_fraction)
+    (0.0 <= hf <= 1.0) || throw(ArgumentError(
+        "holdout_fraction must be in [0, 1], got $(holdout_fraction)."
+    ))
     empty_res = (
         lon = Float64[], lat = Float64[], time = Float64[],
         depth = Float64[], value = Float64[]
@@ -496,6 +528,9 @@ function load_observation_store(
                 keep[i] = false
             elseif !isnothing(lat_range) && !(lat_range[1] <= la_i <= lat_range[2])
                 keep[i] = false
+            elseif hf > 0.0
+                is_ho = _cast_holdout_decision(lo_i, la_i, t_i, hf, holdout_seed)
+                keep[i] = return_holdout ? is_ho : !is_ho
             end
         end
         return (
@@ -553,6 +588,10 @@ function load_observation_store(
             end
             if !isnothing(lat_range) && !(lat_range[1] <= la_f <= lat_range[2])
                 continue
+            end
+            if hf > 0.0
+                is_ho = _cast_holdout_decision(lo_f, la_f, t_rel, hf, holdout_seed)
+                (return_holdout ? is_ho : !is_ho) || continue
             end
             push!(lons, lo_f)
             push!(lats, la_f)

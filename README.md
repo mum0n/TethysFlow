@@ -92,16 +92,16 @@ In `configs/scotian_shelf.toml`, `allow_analytical_fallback = false` requires lo
 
 Computational grids are constructed via [`build_shelf_grid`](src/data/grid_bathymetry.jl) either on spherical geographic coordinates (`crs = "geographic"`, a `LatitudeLongitudeGrid` bounded by `lon_min`, `lon_max`, `lat_min`, `lat_max`) or on projected planar coordinates (`crs` in `"lambert"`, `"utm"`, `"mercator"`, `"rotated"`, a Cartesian `RectilinearGrid` centered at `(lon_center, lat_center)` with azimuth `rotation_deg` counter-clockwise from east and extents `extent_along_shelf_km`, `extent_cross_shelf_km`).
 
-In `configs/scotian_shelf.toml`, the production grid uses a rotated Lambert Conformal Conic projection (`crs = "lambert"`, `rotation_deg = 35.0`, `lambert_lat1 = 42.0`, `lambert_lat2 = 47.0`, centered at `-62.0°E, 44.5°N`) spanning $1056\ \text{km} \times 640\ \text{km}$ on $528 \times 320$ horizontal cells ($2.0\ \text{km}$ isotropic spacing).
+In `configs/scotian_shelf.toml`, the production grid uses a rotated Lambert Conformal Conic projection (`crs = "lambert"`, `rotation_deg = 24.5`, `lambert_lat1 = 42.5`, `lambert_lat2 = 48.5`, centered at `61.5°W, 45.95°N`) spanning $1152\ \text{km} \times 896\ \text{km}$ on $576 \times 448$ horizontal cells ($2.0\ \text{km}$ isotropic spacing).
 
 ### Vertical Discretization and Depth Conventions
 
 All user-facing depth inputs (`[grid] depths`, `inshore_depth`, `shelf_slope`, `vertical_break_depth`, `max_save_depth`) are positive distances $D \ge 0$ downward from the sea surface. Internally, `TethysFlow` maps these to negative Oceananigans elevations $z = -D \le 0$. Legacy negative values are normalized defensively via `abs(Float64(...))` in [`src/config/conversion.jl`](src/config/conversion.jl).
 
-- **`depths`**: Monotonically increasing vector of positive vertical face depths in meters starting at $0.0\ \text{m}$ to domain floor. In `configs/scotian_shelf.toml`, 24 faces (23 layers) span $0\ \text{m}$ to $400\ \text{m}$, with $3\text{–}5\ \text{m}$ spacing in the upper $20\ \text{m}$ and bounded layer expansion ratios ($1.09 \le \Delta z_{k+1}/\Delta z_k \le 1.19$).
+- **`depths`**: Monotonically increasing vector of positive vertical face depths in meters starting at $0.0\ \text{m}$ to domain floor. In `configs/scotian_shelf.toml`, 33 faces (32 layers) span $0\ \text{m}$ to $500\ \text{m}$, with $3\text{–}5\ \text{m}$ spacing in the upper $20\ \text{m}$ and $18\text{–}37\ \text{m}$ spacing through the shelf basins and Laurentian Channel.
 - **`vertical_break_depth`**: Positive shelf-break depth separating refined upper layers from deep layers in `two_segment` stretching.
-- **`inshore_depth`**: Minimum water depth floor ($20.0\ \text{m}$) along wet coastal cells to prevent dry cliff singularities.
-- **`max_save_depth`**: Maximum positive depth ($400.0\ \text{m}$) subsampled for Zarr storage.
+- **`inshore_depth`**: Minimum water depth floor ($10.0\ \text{m}$) along wet coastal cells to prevent dry cliff singularities.
+- **`max_save_depth`**: Maximum positive depth ($500.0\ \text{m}$) retained for Zarr storage.
 
 ### Topography and Immersed Boundaries
 
