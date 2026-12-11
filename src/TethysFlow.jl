@@ -22,14 +22,16 @@ using
     Interpolations,
     Distributions,
     Tethys,
+    TethysBathy,
+    TethysClimateData,
     OffsetArrays,
     Zarr
 
-import Tethys: extract_grid_coordinates
+import TethysClimateData: extract_grid_coordinates
 
 # Provenance registry re-exported from Tethys.
 module Manifest
-    using Tethys.Manifest
+    using TethysClimateData.Manifest
     export DATA_SOURCES, DataSource, fetch_input, input_dir, file_digest, data_provenance,
         data_source, describe_data_sources
 end

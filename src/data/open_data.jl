@@ -65,7 +65,7 @@ function fetch_surface_winds(
     s = replace(lowercase(strip(source)), "-" => "_")
     if s in ("open_meteo", "era5", "open", "openmeteo")
         if isnothing(end_time_iso)
-            return Tethys.fetch_open_meteo_winds(
+            return TethysClimateData.fetch_open_meteo_winds(
                 lon_range = lon_range,
                 lat_range = lat_range,
                 time_iso = time_iso,
@@ -73,7 +73,7 @@ function fetch_surface_winds(
                 verbose = verbose
             )
         end
-        return Tethys.fetch_open_meteo_winds(
+        return TethysClimateData.fetch_open_meteo_winds(
             lon_range = lon_range,
             lat_range = lat_range,
             time_iso = time_iso,
@@ -83,7 +83,7 @@ function fetch_surface_winds(
         )
     elseif s in ("cds", "copernicus", "cdsapi")
         # CDS Copernicus surface wind fetcher accepts only start time_iso.
-        return Tethys.fetch_copernicus_surface_winds(
+        return TethysClimateData.fetch_copernicus_surface_winds(
             lon_range = lon_range,
             lat_range = lat_range,
             time_iso = time_iso,
@@ -110,7 +110,7 @@ function fetch_bathymetry(
 )
     s = replace(lowercase(strip(source)), "-" => "_")
     if s in ("etopo2022", "etopo", "open")
-        return Tethys.fetch_erddap_bathymetry(
+        return TethysClimateData.fetch_erddap_bathymetry(
             lon_range = lon_range,
             lat_range = lat_range,
             output_path = output_path,
@@ -1246,7 +1246,7 @@ function fetch_open_bathymetry(;
     stride::Int = 1,
     verbose::Bool = true
 )
-    return Tethys.fetch_erddap_bathymetry(;
+    return TethysClimateData.fetch_erddap_bathymetry(;
         lon_range = lon_range,
         lat_range = lat_range,
         output_path = output_path,
@@ -1258,141 +1258,36 @@ end
 
 const fetch_etopo2022_bathymetry = fetch_open_bathymetry
 
-"""
-    fetch_open_surface_winds(; kwargs...) -> String
-
-Fetch surface winds from Open-Meteo ERA5 via Tethys.
-"""
-function fetch_open_surface_winds(;
-    lon_range::Tuple{Real, Real} = (-71.0, -53.0),
-    lat_range::Tuple{Real, Real} = (40.0, 48.5),
-    time_iso::AbstractString = "2022-01-01T00:00:00Z",
-    end_time_iso::Union{Nothing, AbstractString} = nothing,
-    output_path::AbstractString = joinpath("inputs", "surface_winds.zarr"),
-    verbose::Bool = true
-)
-    if isnothing(end_time_iso)
-        return Tethys.fetch_open_meteo_winds(;
-            lon_range = lon_range,
-            lat_range = lat_range,
-            time_iso = time_iso,
-            output_path = output_path,
-            verbose = verbose
-        )
-    end
-    return Tethys.fetch_open_meteo_winds(;
-        lon_range = lon_range,
-        lat_range = lat_range,
-        time_iso = time_iso,
-        end_time_iso = end_time_iso,
-        output_path = output_path,
-        verbose = verbose
-    )
-end
-
-const fetch_open_meteo_surface_winds = fetch_open_surface_winds
 
 """
     fetch_natural_earth_coastline(; kwargs...) -> String
 
-Fetch Natural Earth coastline vector via Tethys.
+Resolve Natural Earth coastline through the TethysBathy repository and write
+it as GeoParquet, returning the output path.
 """
 function fetch_natural_earth_coastline(;
     lon_range::Tuple{Real, Real} = (-71.0, -53.0),
     lat_range::Tuple{Real, Real} = (40.0, 48.5),
     resolution::AbstractString = "10m",
-    output_path::AbstractString = joinpath("inputs", "coastline.dat"),
+    output_path::AbstractString = joinpath("inputs", "coastline.parquet"),
     margin_deg::Real = 1.0,
     verbose::Bool = true
 )
-    # Delegate to the Tethys abstraction layer, qualified. Unqualified, this call
-    # resolves to THIS wrapper rather than to `Tethys.fetch_natural_earth_coastline`
-    # (both share the name), which is self-recursion and blows the stack.
-    return Tethys.fetch_natural_earth_coastline(;
-        lon_range = lon_range,
-        lat_range = lat_range,
+    region = (
+        Float64(minimum(lon_range)) - Float64(margin_deg),
+        Float64(maximum(lon_range)) + Float64(margin_deg),
+        Float64(minimum(lat_range)) - Float64(margin_deg),
+        Float64(maximum(lat_range)) + Float64(margin_deg),
+    )
+    rings = TethysBathy.resolve_coastline(
+        region = region,
+        sources = [:natural_earth],
         resolution = resolution,
-        output_path = output_path,
-        margin_deg = margin_deg,
+        fallback = :bundled,
         verbose = verbose
     )
-end
-
-"""
-    fetch_open_woa_climatology(; kwargs...) -> NamedTuple
-
-Fetch World Ocean Atlas 2023 climatology via Tethys.
-"""
-function fetch_open_woa_climatology(;
-    lon_range::Tuple{Real, Real} = (-71.0, -53.0),
-    lat_range::Tuple{Real, Real} = (40.0, 48.5),
-    month::Int = 0,
-    output_dir::AbstractString = "inputs",
-    include_o2::Bool = true,
-    verbose::Bool = true
-)
-    return Tethys.fetch_woa23(;
-        lon_range = lon_range,
-        lat_range = lat_range,
-        month = month,
-        output_dir = output_dir,
-        include_o2 = include_o2,
-        verbose = verbose
-    )
-end
-
-"""
-    fetch_boundary_hydrography(source::Symbol; kwargs...) -> NamedTuple
-
-Acquire boundary hydrography via Tethys.
-
-With `with_velocities = true` the boundary zonal and meridional velocity are fetched
-and returned as well, for a momentum sponge that relaxes toward an observed current
-rather than toward a hand-entered constant.
-"""
-function fetch_boundary_hydrography(
-    source::Symbol;
-    lon_range::Tuple{Real, Real} = (-71.0, -53.0),
-    lat_range::Tuple{Real, Real} = (40.0, 48.5),
-    input_dir::AbstractString = "inputs",
-    month::Int = 0,
-    verbose::Bool = true,
-    with_velocities::Bool = false
-)
-    return Tethys.fetch_boundary_hydrography(
-        source;
-        lon_range = lon_range,
-        lat_range = lat_range,
-        input_dir = input_dir,
-        month = month,
-        verbose = verbose,
-        with_velocities = with_velocities
-    )
-end
-
-"""
-    fetch_copernicus_physics_subset(; kwargs...) -> String
-
-Download a regional subset of 3D temperature and salinity from Copernicus Marine (GLORYS).
-"""
-function fetch_copernicus_physics_subset(; kwargs...)
-    return Tethys.fetch_copernicus_physics_subset(; kwargs...)
-end
-
-"""
-    fetch_copernicus_hydrography_with_fallback(; kwargs...) -> String
-
-Fetch 3D temperature/salinity from Copernicus Marine with dataset fallback chain.
-"""
-function fetch_copernicus_hydrography_with_fallback(; kwargs...)
-    return Tethys.fetch_copernicus_hydrography_with_fallback(; kwargs...)
-end
-
-"""
-    fetch_copernicus_surface_winds(; kwargs...) -> String
-
-Fetch surface winds from Copernicus Climate Data Store (ERA5).
-"""
-function fetch_copernicus_surface_winds(; kwargs...)
-    return Tethys.fetch_copernicus_surface_winds(; kwargs...)
+    ds = TethysBathy.coastline_dataset(rings)
+    mkpath(dirname(output_path))
+    Tethys.save_dataset(output_path, ds; backend = :geoparquet, overwrite = true)
+    return String(output_path)
 end

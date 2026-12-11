@@ -4,7 +4,7 @@
 # `TethysFlow.jl` so model builders and store writers are already in scope.
 # Larval tracking, metrics, and figure segments live in `TethysDrift`; stubs
 # below raise an informative error at the call site if invoked directly.
-# Uses module-level imports (`Oceananigans`, `prettytime`, `Tethys`, `Tethys.Manifest`).
+# Uses module-level imports (`Oceananigans`, `prettytime`, `Tethys`, `TethysClimateData.Manifest`).
 
 """
     resolve_hydro_model_path(opts::HydrodynamicOptions, default_filename::String) -> Tuple{String, String}
@@ -82,7 +82,7 @@ function _woa_store_locations(opts::HydrodynamicOptions)
     # The central Tethys store first (projects/lakehouse/Tethys/woa23), then the run and
     # its siblings. Reading the central copy means a ~1.8 GB climatology is fetched once
     # per machine, not once per run.
-    dirs = AbstractString[Tethys.store_path("woa23"), opts.input_dir, joinpath(root, "inputs")]
+    dirs = AbstractString[TethysClimateData.store_path("woa23"), opts.input_dir, joinpath(root, "inputs")]
     for scan in (joinpath(root, "work"), joinpath(root, "outputs"))
         isdir(scan) && for d in readdir(scan; join = true)
             push!(dirs, joinpath(d, "inputs"))
@@ -203,7 +203,7 @@ everywhere else. Every segment asks through here, so they cannot disagree about 
 floor.
 """
 function _run_bathymetry_source(opts::HydrodynamicOptions)
-    return Tethys.preferred_bathymetry_source(;
+    return TethysClimateData.preferred_bathymetry_source(;
         source = opts.bathy_source,
         lon_range = opts.domain_lon,
         lat_range = opts.domain_lat
@@ -275,16 +275,21 @@ function _run_bathymetry(; opts::HydrodynamicOptions, force::Bool = false)
         println("Cached bathymetry at $(output_path) does not cover $(opts.domain_lon) x $(opts.domain_lat) at target resolution; refreshing...")
     end
 
-    bathy = Tethys.bathymetry_field(;
+    # The repository is the definitive source: it answers from a stored product
+    # when one covers the domain, and otherwise acquires the source through the
+    # registered drivers and stores it. The run-local artefact is kept as a cache
+    # for the rest of this run.
+    bathy = TethysBathy.resolve_bathymetry_field(;
+        region = (opts.domain_lon[1], opts.domain_lon[2],
+                  opts.domain_lat[1], opts.domain_lat[2]),
         source = source,
-        lon_range = opts.domain_lon,
-        lat_range = opts.domain_lat,
-        output_path = output_path,
-        force = true
+        force = force
     )
-    println("Bathymetry source: $(source) (", Tethys.BATHYMETRY_SOURCES[source], ")")
-    return (source = source, output_path = output_path, elevation = bathy.elevation,
-            lon = bathy.lon, lat = bathy.lat)
+    mkpath(dirname(output_path))
+    Tethys.save_dataset(output_path, bathy.dataset; overwrite = true)
+    println("Bathymetry source: $(bathy.source)")
+    return (source = bathy.source, output_path = output_path,
+            elevation = bathy.elevation, lon = bathy.lon, lat = bathy.lat)
 end
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -331,13 +336,17 @@ function run_segment_data(; opts::HydrodynamicOptions = HydrodynamicOptions())
     if !coast_valid
         src = opts.coastline_source
         println("Retrieving coastline ($(src))...")
-        Tethys.fetch_natural_earth_coastline(
-            lon_range = opts.domain_lon,
-            lat_range = opts.domain_lat,
+        rings = TethysBathy.resolve_coastline(
+            region = (opts.domain_lon[1], opts.domain_lon[2],
+                      opts.domain_lat[1], opts.domain_lat[2]),
+            sources = [:natural_earth],
             resolution = replace(src, "natural_earth_" => ""),
-            output_path = coastline_file,
-            force = true
+            fallback = :bundled,
+            verbose = true
         )
+        coast_ds = TethysBathy.coastline_dataset(rings)
+        Tethys.save_dataset(coastline_file, coast_ds;
+                            backend = :geoparquet, overwrite = true)
     end
 
     bathy_nc   = joinpath(opts.input_dir, "bathymetry_active.nc")
@@ -379,10 +388,10 @@ function run_segment_data(; opts::HydrodynamicOptions = HydrodynamicOptions())
             # `resolved_cache_path`, not the raw `.cache` template: the template names
             # `<store>`, and a test that substitutes only `<output_dir>` looks at a
             # `<store>/tpxo9/...` directory that never exists, so it re-fetches every run.
-            tides_file = Tethys.resolved_cache_path(:tides, opts.output_dir)
+            tides_file = TethysClimateData.resolved_cache_path(:tides, opts.output_dir)
             if !isfile(tides_file)
                 println("Retrieving tidal solution ($(opts.tides_source))...")
-                tides_res = Tethys.fetch_input(:tides, opts.output_dir)
+                tides_res = TethysClimateData.fetch_input(:tides, opts.output_dir)
                 tides_file = tides_res isa AbstractString ? String(tides_res) : tides_file
             end
             println("Tidal solution: $tides_file")
@@ -425,21 +434,21 @@ function run_segment_data(; opts::HydrodynamicOptions = HydrodynamicOptions())
     # registry reflects what this run actually consumed. Idempotent: a key that
     # is already registered is left untouched rather than re-published.
     try
-        _cat = Tethys.TethysDataCatalog(Tethys.default_catalog_path())
+        _cat = TethysClimateData.TethysDataCatalog(TethysClimateData.default_catalog_path())
         if !haskey(_cat.key_index, :nwa_bathymetry)
-            Tethys.publish_dataset!(_cat, bathy_file;
+            TethysClimateData.publish_dataset!(_cat, bathy_file;
                 key = :nwa_bathymetry, name = "NW Atlantic Bathymetry (NWA)",
                 tier = :raw, producer = "TethysFlow", format = :netcdf,
                 variables = ["elevation"])
         end
         if !haskey(_cat.key_index, :era5_wind)
-            Tethys.publish_dataset!(_cat, wind_file;
+            TethysClimateData.publish_dataset!(_cat, wind_file;
                 key = :era5_wind, name = "ERA5 surface wind stress (Open-Meteo)",
                 tier = :raw, producer = "TethysFlow",
                 format = endswith(wind_file, ".zarr") ? :zarr : :netcdf,
                 variables = ["tau_x", "tau_y"])
         end
-        println("Catalog updated: $(Tethys.default_catalog_path())")
+        println("Catalog updated: $(TethysClimateData.default_catalog_path())")
     catch e
         @warn "Catalog registration failed" exception = e
     end
@@ -624,7 +633,7 @@ to the study domain would put the interpolation's edge exactly on the sponge.
 """
 function fetch_boundary_tracers(source::Symbol, opts)
     glorys_yr = clamp(_reference_year(opts), 1993, 2020)
-    return Tethys.fetch_boundary_hydrography(source;
+    return TethysClimateData.fetch_boundary_hydrography(source;
         lon_range = opts.embedding_lon, lat_range = opts.embedding_lat,
         input_dir = opts.input_dir,
         month = opts.hydrography_month,
@@ -645,7 +654,7 @@ function _build_monthly_boundary_tracers(opts::HydrodynamicOptions, raw_path::Ab
     T_itps = Function[]
     S_itps = Function[]
     for m in 1:12
-        itp = Tethys.build_boundary_tracer_interpolators(
+        itp = TethysClimateData.build_boundary_tracer_interpolators(
             raw_path, raw_path; T_name = "thetao", S_name = "so", months = [m]
         )
         push!(T_itps, itp.T)
@@ -661,7 +670,7 @@ function _build_monthly_boundary_velocities(vel_path::AbstractString, t0_month::
     u_itps = Function[]
     v_itps = Function[]
     for m in 1:12
-        itp = Tethys.build_boundary_velocity_interpolators(
+        itp = TethysClimateData.build_boundary_velocity_interpolators(
             vel_path; u_name = "uo", v_name = "vo", months = [m]
         )
         push!(u_itps, itp.u)
@@ -754,10 +763,10 @@ function run_segment_model(;
     tidal_forcing = if opts.enable_tides
         src_str = lowercase(strip(String(opts.tides_source)))
         if !(src_str in ("analytic", "synthetic", "none", "off", "false"))
-            tides_file = Tethys.resolved_cache_path(:tides, opts.output_dir)
+            tides_file = TethysClimateData.resolved_cache_path(:tides, opts.output_dir)
             if !isfile(tides_file)
                 println("Tidal solution missing at $(tides_file); retrieving via fetch_input(:tides)...")
-                tides_res = Tethys.fetch_input(:tides, opts.output_dir)
+                tides_res = TethysClimateData.fetch_input(:tides, opts.output_dir)
                 tides_file = tides_res isa AbstractString ? String(tides_res) : tides_file
             end
             if !isfile(tides_file)
@@ -932,7 +941,7 @@ function run_segment_model(;
                     )
                     [opts.hydrography_month]
                 end
-                boundary_velocity_data = Tethys.build_boundary_velocity_interpolators(
+                boundary_velocity_data = TethysClimateData.build_boundary_velocity_interpolators(
                     projected_velocity_file; u_name = "uo", v_name = "vo", months = m)
             end
         end
@@ -1294,13 +1303,13 @@ function run_segment_model(;
 
         if isempty(t_file) || isempty(s_file)
             println("Fetching WOA23 climatology via Tethys...")
-            woa_res = Tethys.fetch_woa23(
+            woa_res = TethysClimateData.fetch_woa23(
                 lon_range = opts.domain_lon,
                 lat_range = opts.domain_lat,
                 month = opts.hydrography_month,
                 # WOA23 is a shared, machine-level product; it lands in the central Tethys
-                # store (Tethys.store_path("woa23")) rather than this run's inputs.
-                output_dir = Tethys.store_path("woa23")
+                # store (TethysClimateData.store_path("woa23")) rather than this run's inputs.
+                output_dir = TethysClimateData.store_path("woa23")
             )
             # Re-resolve through the same resolver the check above used, not through this
             # run's input directory. The fetch writes to the store, so looking for the result
@@ -1377,7 +1386,7 @@ function run_segment_model(;
             try
                 if !isfile(copernicus_file)
                     println("Fetching Copernicus Marine hydrography (trying GLOPHY-2 → GLO12 → GLORYS12 → NRT)...")
-                    Tethys.fetch_copernicus_hydrography_with_fallback(
+                    TethysClimateData.fetch_copernicus_hydrography_with_fallback(
                         lon_range = opts.domain_lon,
                         lat_range = opts.domain_lat,
                         start_date = "$(start_yr)-01-01",

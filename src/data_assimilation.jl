@@ -1021,7 +1021,7 @@ function assimilation_status(opts::HydrodynamicOptions)
         note::String
     }[]
 
-    woa_dir = Tethys.store_path("woa23")
+    woa_dir = TethysClimateData.store_path("woa23")
     shared = [
         (:bathymetry, :bathymetry,
          "measured bathymetry, resolved by coverage (see `preferred_bathymetry_source`)"),
@@ -1036,7 +1036,7 @@ function assimilation_status(opts::HydrodynamicOptions)
             woa_dir
         else
             try
-                Tethys.resolved_cache_path(key, opts.output_dir)
+                TethysClimateData.resolved_cache_path(key, opts.output_dir)
             catch
                 "unresolved"
             end
@@ -1067,7 +1067,7 @@ function assimilation_status(opts::HydrodynamicOptions)
     return (
         run_dir = abspath(opts.output_dir),
         run_store = run_store,
-        shared_root = Tethys.store_root(),
+        shared_root = TethysClimateData.store_root(),
         inputs = rows,
         present = [r.role for r in rows if r.present],
         absent = [r.role for r in rows if !r.present && r.role != :output],

@@ -274,7 +274,7 @@ Wrap a base `LatitudeLongitudeGrid` with an `ImmersedBoundaryGrid` using
 `GridFittedBottom` representing ocean seafloor topography.
 
 `bathymetry` is either the `(Nx, Ny)` topography matrix itself, or a `TethysDataset` it is
-read from through `Tethys.bathymetry_arrays`, which selects the elevation variable
+read from through `TethysClimateData.bathymetry_arrays`, which selects the elevation variable
 and resolves the `(lon, lat)` orientation from the dimensions the dataset declared. A file
 path is deliberately not accepted: which file a source resolves to, and in what format, is
 decided inside `Tethys`, and a caller that passes a path is making that decision
@@ -576,29 +576,30 @@ function build_immersed_grid_from_real_data(
             elev = ndims(raw) == 1 ? reshape(raw, :, 1) : permutedims(raw, perm)
             (elev, lon_c, lat_c)
         else
-            bathy = Tethys.bathymetry_field(;
+            bathy = TethysBathy.resolve_bathymetry_field(;
+                region = (lon_range[1], lon_range[2],
+                          lat_range[1], lat_range[2]),
                 source = source,
-                lon_range = lon_range,
-                lat_range = lat_range,
-                tier = tier,
                 varname = varname,
-                output_path = output_path,
-                force = true,
-                kwargs...
+                force = true
             )
+            if !isnothing(output_path)
+                mkpath(dirname(output_path))
+                Tethys.save_dataset(output_path, bathy.dataset; overwrite = true)
+            end
             (bathy.elevation, bathy.lon, bathy.lat)
         end
     else
-        bathy = Tethys.bathymetry_field(;
+        bathy = TethysBathy.resolve_bathymetry_field(;
+            region = (lon_range[1], lon_range[2], lat_range[1], lat_range[2]),
             source = source,
-            lon_range = lon_range,
-            lat_range = lat_range,
-            tier = tier,
             varname = varname,
-            output_path = output_path,
-            force = force,
-            kwargs...
+            force = force
         )
+        if !isnothing(output_path)
+            mkpath(dirname(output_path))
+            Tethys.save_dataset(output_path, bathy.dataset; overwrite = true)
+        end
         (bathy.elevation, bathy.lon, bathy.lat)
     end
 

@@ -1,12 +1,12 @@
 # TethysFlow
 
-`TethysFlow` is a regional hydrostatic ocean circulation model built on `Oceananigans.jl` and integrated with the `Tethys` geospatial data layer. It ingests published bathymetric, coastline, atmospheric, tidal, and hydrographic products, constructs an immersed-boundary computational grid, integrates the three-dimensional primitive equations, and persists realized circulation fields to self-contained Zarr stores.
+`TethysFlow` is a regional hydrostatic ocean circulation model built on `Oceananigans.jl` and integrated with the `Tethys` geospatial data layer and the `TethysBathy` bathymetry and coastline repository. It ingests published bathymetric, coastline, atmospheric, tidal, and hydrographic products, constructs an immersed-boundary computational grid, integrates the three-dimensional primitive equations, and persists realized circulation fields to self-contained Zarr stores.
 
 ## Architectural Overview
 
 `TethysFlowRun.jl` executes the pipeline stages implemented in [`src/driver.jl`](src/driver.jl):
 
-- **Data Ingestion (`--data`)**: Resolves and fetches bathymetry soundings, coastline polygons, surface meteorological forcing, tidal harmonic atlases, and open-boundary hydrography into the shared lakehouse and run input directory.
+- **Data Ingestion (`--data`)**: Resolves bathymetry and coastline through the `TethysBathy` repository, fetches surface meteorological forcing, tidal harmonic atlases, and open-boundary hydrography into the shared lakehouse and run input directory.
 - **Grid & Immersed Boundary (`--grid`)**: Builds either a spherical `LatitudeLongitudeGrid` or a projected planar `RectilinearGrid` (`lambert`, `utm`, `mercator`, `rotated`) on CPU or GPU (CUDA), fitting real seafloor topography via `GridFittedBottom`.
 - **Hydrodynamic Model (`--model`)**: Assembles a `HydrostaticFreeSurfaceModel` with the TEOS-10 equation of state, Coriolis acceleration, split-explicit free surface, vertical turbulence closure, horizontal scalar diffusivity, quadratic bottom drag, surface heat and momentum fluxes, tidal forcing, and open-boundary sponge relaxation.
 - **Numerical Simulation (`--sim`)**: Advances baroclinic and barotropic modes adaptively, writes periodic Oceananigans JLD2 restart checkpoints, logs Courant numbers, and streams 4D field snapshots (`u`, `v`, `w`, `T`, `S`) to a Tethys Zarr store.

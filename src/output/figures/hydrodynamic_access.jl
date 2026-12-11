@@ -497,11 +497,11 @@ end
     ) -> Vector{NamedTuple}
 
 Land rings the mask is drawn against, in the order the caller can see: the rings
-passed explicitly, else the run's own fetched coastline, else the region's
-bundled rings.
+passed explicitly, else the run's own fetched coastline, else the offline rings
+owned by TethysBathy.
 
 `coastline_path` names the coastline GeoParquet file, or the directory holding
-it as `coastline.parquet`. No file and no path means the region's rings, which
+it as `coastline.parquet`. No file and no path means the bundled rings, which
 is the only case where a figure is masked against land the run did not fetch.
 """
 function resolve_land_mask_coastline(
@@ -518,7 +518,7 @@ function resolve_land_mask_coastline(
             isfile(candidate) && return Tethys.load_coastline_polygons(candidate)
         end
     end
-    return Tethys.SCOTIAN_SHELF_COASTLINE
+    return TethysBathy.bundled_coastline()
 end
 
 """
