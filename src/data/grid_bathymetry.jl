@@ -211,6 +211,12 @@ end
     load_vertical_grid_csv(filepath::AbstractString) -> Vector{Float64}
 
 Load vertical layer face coordinates from a CSV file (e.g. `scotian_shelf_vertical_grid.csv`).
+
+Both sign conventions are accepted and normalized to the one Oceananigans requires:
+positive-downward depths (the convention of inline `[grid] depths`, starting at 0 m at
+the surface and increasing downward) and negative-upward z coordinates (ascending from
+the deepest face to 0 m at the surface). The returned vector is always negative and
+strictly ascending, ending at 0.0 m.
 """
 function load_vertical_grid_csv(filepath::AbstractString)::Vector{Float64}
     if !isfile(filepath)
@@ -243,24 +249,40 @@ function load_vertical_grid_csv(filepath::AbstractString)::Vector{Float64}
         end
         push!(faces, top_val)
     end
-    if !issorted(faces)
-        if issorted(faces; rev = true)
-            error(
-                "Vertical grid file $(filepath) is written positive-downward (first face " *
-                "$(first(faces)) m, last $(last(faces)) m). Oceananigans requires z faces " *
-                "NEGATIVE and ascending, ending at 0 m at the surface: rewrite so the first " *
-                "row is the deepest layer and the last row's top is 0.0.")
-        end
-        error("Parsed vertical grid faces from $(filepath) are not monotonically sorted.")
+    isempty(faces) && error("Vertical grid file $(filepath) contains no layer bounds.")
+    tol = 1e-6
+    # Normalize the two accepted conventions to positive-downward depths first.
+    depths = if all(f -> f >= -tol, faces)
+        faces
+    elseif all(f -> f <= tol, faces)
+        -faces
+    else
+        error(
+            "Vertical grid file $(filepath) mixes positive-downward depths and "
+            * "negative-upward z coordinates (range $(minimum(faces)) to $(maximum(faces))). "
+            * "Use one convention throughout."
+        )
     end
-    abs(last(faces)) <= 1e-6 || error(
-        "Vertical grid faces from $(filepath) must end at 0.0 m (the surface); got " *
-        "$(last(faces)) m.")
-    faces[end] = 0.0
-    first(faces) < 0 || error(
-        "Vertical grid faces from $(filepath) must be negative below the surface; got " *
-        "$(first(faces)) m as the first (deepest) face.")
-    return faces
+    any(f -> f < -tol, depths) && error(
+        "Vertical grid file $(filepath) contains negative depths after "
+        * "normalization ($(minimum(depths)) m); depths must be positive downward."
+    )
+    sort!(depths)
+    abs(first(depths)) <= tol || error(
+        "Vertical grid file $(filepath) must include the surface (0.0 m); "
+        * "its shallowest face is $(first(depths)) m."
+    )
+    z_faces = -reverse(depths)
+    z_faces[end] = 0.0
+    all(diff(z_faces) .> 0) || error(
+        "Vertical grid faces from $(filepath) are not strictly monotonic after "
+        * "normalization: $(z_faces)."
+    )
+    first(z_faces) < -tol || error(
+        "Vertical grid file $(filepath) has no water column below the surface "
+        * "(deepest face $(first(z_faces)) m)."
+    )
+    return z_faces
 end
 
 """
@@ -515,6 +537,50 @@ function _fit_bathymetry_to_grid(
 end
 
 """
+    _cached_bathymetry_source(ds) -> Union{Symbol, Nothing}
+
+Registry key of the source recorded in a cached bathymetry artefact, or `nothing`
+when the artefact does not declare one. The Tethys products record the request as
+`bathymetry_source`; products saved directly by a run may only carry
+`resolved_from` or a free-text `source`, so the registry keys are matched against
+the text as a last resort.
+"""
+function _cached_bathymetry_source(ds)
+    for key in ("bathymetry_source", "resolved_from", "source")
+        raw = get(ds.attrs, key, get(ds.attrs, Symbol(key), nothing))
+        raw === nothing && continue
+        text = lowercase(string(raw))
+        exact = try
+            TethysBathy.bathy_source(text).key
+        catch
+            nothing
+        end
+        exact === nothing || return exact
+        hits = [k for k in TethysBathy.bathy_source_keys() if occursin(string(k), text)]
+        length(hits) == 1 && return first(hits)
+    end
+    return nothing
+end
+
+"""
+    _cached_bathymetry_datum(ds, elev_ga) -> Union{String, Nothing}
+
+Vertical datum declared by a cached bathymetry artefact, checked on the dataset
+attributes first and then on the elevation variable, or `nothing` when absent.
+"""
+function _cached_bathymetry_datum(ds, elev_ga)
+    for attrs in (ds.attrs, elev_ga.attrs)
+        for key in ("vertical_datum", "datum")
+            raw = get(attrs, key, get(attrs, Symbol(key), nothing))
+            raw === nothing && continue
+            text = lowercase(strip(string(raw)))
+            isempty(text) || return text
+        end
+    end
+    return nothing
+end
+
+"""
     build_immersed_grid_from_real_data(
         grid;
         projection = nothing,
@@ -531,6 +597,12 @@ end
 
 Construct an `ImmersedBoundaryGrid` by interpolating real-world bathymetry onto the target
 model grid coordinates.
+
+A cached artefact at `output_path` is reused only when its axes cover the grid's geographic
+bounds, its recorded source answers this request (including the NWA spacing requirement),
+and its recorded vertical datum agrees with the source's registry datum. The source that
+was actually realized is written back to the artefact as `bathymetry_source` and reported,
+because a regional request outside the source's soundings is answered by ETOPO 2022.
 """
 function build_immersed_grid_from_real_data(
     grid;
@@ -548,6 +620,47 @@ function build_immersed_grid_from_real_data(
 )
     base_g = grid isa ImmersedBoundaryGrid ? grid.underlying_grid : grid
     lon_range, lat_range = grid_geographic_bounds(base_g; projection = projection)
+    bathy_region = (lon_range[1], lon_range[2], lat_range[1], lat_range[2])
+    requested_src = try
+        TethysClimateData.preferred_bathymetry_source(
+            ; source = source, lon_range = lon_range, lat_range = lat_range)
+    catch err
+        @warn "Could not resolve the requested bathymetry source; a cached product " *
+              "will only be checked for coverage." exception = err
+        nothing
+    end
+
+    resolve_and_save! = function ()
+        bathy = TethysBathy.resolve_bathymetry_field(;
+            region = bathy_region,
+            source = source,
+            varname = varname,
+            force = force
+        )
+        realized = try
+            TethysBathy.bathy_source(bathy.source).key
+        catch
+            Symbol(lowercase(string(bathy.source)))
+        end
+        # Record what was actually realized, not what was asked for: a regional
+        # request outside the source's soundings is answered by ETOPO 2022.
+        bathy.dataset.attrs["bathymetry_source"] = string(realized)
+        bathy.dataset.attrs["bathymetry_requested_source"] =
+            string(requested_src === nothing ? :auto : requested_src)
+        if !isnothing(output_path)
+            mkpath(dirname(output_path))
+            Tethys.save_dataset(output_path, bathy.dataset; overwrite = true)
+        end
+        requested = requested_src === nothing ? :auto : requested_src
+        if requested !== :auto && realized != requested
+            println("Bathymetry: requested $(requested), realized $(realized) " *
+                    "(the regional source does not cover $(bathy_region); metadata " *
+                    "must record $(realized)).")
+        else
+            println("Bathymetry: requested $(requested), realized $(realized).")
+        end
+        return (bathy.elevation, bathy.lon, bathy.lat)
+    end
 
     bathy_elevation, bathy_lon, bathy_lat = if !force && !isnothing(output_path) && (isfile(output_path) || isdir(output_path))
         ds = Tethys.load_dataset(output_path)
@@ -558,8 +671,15 @@ function build_immersed_grid_from_real_data(
         lon_c, _ = Tethys.axis(ds, :lon)
         lat_c, _ = Tethys.axis(ds, :lat)
         tol = 0.15
-        src_sym = source === nothing ? :auto : Symbol(lowercase(string(source)))
-        res_ok = !(src_sym in (:nwa_bathymetry, :nwa)) || (
+        # A cached product that cannot be shown to answer this request is not
+        # reused, even if it sits at the expected path.
+        effective_src = if requested_src === nothing ||
+                           TethysBathy.source_covers(requested_src, bathy_region)
+            requested_src
+        else
+            :etopo
+        end
+        res_ok = !(effective_src in (:nwa, :chs)) || (
             length(lon_c) >= 2 && length(lat_c) >= 2 &&
             abs(Float64(lon_c[end]) - Float64(lon_c[1])) / (length(lon_c) - 1) <= 0.03 &&
             abs(Float64(lat_c[end]) - Float64(lat_c[1])) / (length(lat_c) - 1) <= 0.03
@@ -569,38 +689,41 @@ function build_immersed_grid_from_real_data(
                     maximum(lon_c) >= Float64(lon_range[2]) - tol &&
                     minimum(lat_c) <= Float64(lat_range[1]) + tol &&
                     maximum(lat_c) >= Float64(lat_range[2]) - tol
-        if bounds_ok && res_ok
+        cached_src = _cached_bathymetry_source(ds)
+        source_ok = cached_src !== nothing && effective_src !== nothing &&
+                    cached_src === effective_src
+        datum_ok = true
+        datum_note = ""
+        if source_ok
+            expected_datum = lowercase(TethysBathy.bathy_source(cached_src).vertical_datum)
+            cached_datum = _cached_bathymetry_datum(ds, elev_ga)
+            if cached_datum !== nothing && cached_datum != "unknown" &&
+               cached_datum != expected_datum
+                datum_ok = false
+                datum_note = " (vertical datum '$(cached_datum)' != '$(expected_datum)')"
+            end
+        end
+        if bounds_ok && res_ok && source_ok && datum_ok
+            if requested_src !== nothing && cached_src !== requested_src
+                println("Bathymetry: reusing cached $(cached_src) product; requested " *
+                        "$(requested_src) is not available over $(bathy_region).")
+            end
             raw_any = Array(elev_ga.data)
             any(ismissing, raw_any) && error("Bathymetry variable '$(elev_var)' contains missing values.")
             raw = Float64.(raw_any)
             elev = ndims(raw) == 1 ? reshape(raw, :, 1) : permutedims(raw, perm)
             (elev, lon_c, lat_c)
         else
-            bathy = TethysBathy.resolve_bathymetry_field(;
-                region = (lon_range[1], lon_range[2],
-                          lat_range[1], lat_range[2]),
-                source = source,
-                varname = varname,
-                force = true
-            )
-            if !isnothing(output_path)
-                mkpath(dirname(output_path))
-                Tethys.save_dataset(output_path, bathy.dataset; overwrite = true)
-            end
-            (bathy.elevation, bathy.lon, bathy.lat)
+            reason = !bounds_ok ? "bounds do not cover the grid" :
+                     !res_ok ? "resolution is coarser than the NWA product" :
+                     !source_ok ? "recorded source $(something(cached_src, :unknown)) does " *
+                                  "not answer the request ($(something(effective_src, :auto)))" :
+                     "vertical datum mismatch" * datum_note
+            println("Cached bathymetry at $(output_path) is not reusable: $(reason). Refreshing.")
+            resolve_and_save!()
         end
     else
-        bathy = TethysBathy.resolve_bathymetry_field(;
-            region = (lon_range[1], lon_range[2], lat_range[1], lat_range[2]),
-            source = source,
-            varname = varname,
-            force = force
-        )
-        if !isnothing(output_path)
-            mkpath(dirname(output_path))
-            Tethys.save_dataset(output_path, bathy.dataset; overwrite = true)
-        end
-        (bathy.elevation, bathy.lon, bathy.lat)
+        resolve_and_save!()
     end
 
     conditioned_topo = _fit_bathymetry_to_grid(

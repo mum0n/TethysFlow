@@ -20,7 +20,8 @@ import CairoMakie: record
     ) -> Int
 
 Resolve discrete vertical grid level index from either continuous depth in meters
-(positive or negative) or discrete index.
+(positive or negative) or discrete index. When both are given, `depth_level`
+takes precedence over `depth`.
 
 The store's depth axis is the model's own cell-centre order, which runs **deepest
 first**: level 1 is the deepest layer and the last level is the surface. So an
@@ -36,12 +37,12 @@ function resolve_depth_index(
 )::Int
     nz = length(depths)
     nz == 0 && return 1
-    if !isnothing(depth)
-        target_z = depth > 0 ? -Float64(depth) : Float64(depth)
-        return argmin([abs(Float64(d) - target_z) for d in depths])
-    elseif !isnothing(depth_level)
+    if !isnothing(depth_level)
         (1 <= depth_level <= nz) || throw(BoundsError(depths, depth_level))
         return Int(depth_level)
+    elseif !isnothing(depth)
+        target_z = depth > 0 ? -Float64(depth) : Float64(depth)
+        return argmin([abs(Float64(d) - target_z) for d in depths])
     else
         # The surface: the level nearest z = 0, whichever end of the axis it is on.
         return argmin([abs(Float64(d)) for d in depths])
@@ -56,7 +57,8 @@ end
     ) -> Int
 
 Resolve discrete temporal snapshot index from either continuous timestamp in seconds
-or discrete index. Defaults to first snapshot (index 1).
+or discrete index. When both are given, `time_index` takes precedence over
+`time_seconds`. Defaults to first snapshot (index 1).
 """
 function resolve_time_index(
     times::AbstractVector{<:Real},
@@ -65,14 +67,48 @@ function resolve_time_index(
 )::Int
     nt = length(times)
     nt == 0 && return 1
-    if !isnothing(time_seconds)
-        return argmin([abs(Float64(t) - Float64(time_seconds)) for t in times])
-    elseif !isnothing(time_index)
+    if !isnothing(time_index)
         (1 <= time_index <= nt) || throw(BoundsError(times, time_index))
         return Int(time_index)
+    elseif !isnothing(time_seconds)
+        return argmin([abs(Float64(t) - Float64(time_seconds)) for t in times])
     else
         return 1
     end
+end
+
+"""
+    _time_axis(dims) -> Union{Int, Nothing}
+
+Index of the time axis in a variable's dimension tuple, matched by declared name.
+Returns `nothing` when the variable carries no time dimension (a static field).
+"""
+function _time_axis(dims)::Union{Int, Nothing}
+    for (i, d) in enumerate(dims)
+        d.name === :time && return i
+    end
+    return nothing
+end
+
+"""
+    _select_time(var, m::Int) -> Array{Float64}
+
+One time slice of a Tethys variable, with its declared time axis dropped.
+The axis is located through `var.dims` (the store's `_ARRAY_DIMENSIONS`), not
+assumed to be the last one. A variable without a time dimension is returned whole.
+"""
+function _select_time(var, m::Int)::Array{Float64}
+    arr = var.data
+    t_axis = _time_axis(var.dims)
+    if isnothing(t_axis)
+        return Array{Float64}(arr)
+    end
+    nt = size(arr, t_axis)
+    (1 <= m <= nt) || error(
+        "Time index $(m) is outside 1:$(nt) for a variable with dimensions " *
+        "$([d.name for d in var.dims]).")
+    idx = ntuple(i -> i == t_axis ? m : Colon(), ndims(arr))
+    return Array{Float64}(arr[idx...])
 end
 
 """
@@ -109,6 +145,11 @@ hydrodynamics advected with. Only when both are absent is a shear-stratification
 Richardson number `Ri = N^2 / [(∂u/∂z)^2 + (∂v/∂z)^2]` used to synthesize a diffusivity/viscosity
 *proxy*. That proxy is not a model output and will generally disagree with the integrated
 physics; it exists only so legacy records lacking native mixing fields remain plottable.
+
+`depths` may be positive-downward or negative-upward, and in either vertical order: a run
+store is deepest-first, the synthetic fallback surface-first. They are normalized here to
+signed z (0 at the surface, negative below) and the gradients use the signed interval, so
+`N²` and `∂S/∂z` do not depend on the axis order.
 """
 function compute_hydrodynamic_diagnostics(
     lons::AbstractVector{<:Real},
@@ -128,6 +169,12 @@ function compute_hydrodynamic_diagnostics(
     nx = length(lons)
     ny = length(lats)
     nz = length(depths)
+
+    # Depth convention: accept either positive-downward or negative-upward input and
+    # normalize to signed z (0 at the surface, negative below it) once, here. The axis
+    # may run deepest-first (a store) or surface-first (the synthetic default); the
+    # gradient ratios below are invariant to that ordering, but the sign of z is not.
+    z_depths = [-abs(Float64(d)) for d in depths]
 
     # Seawater density (Boussinesq linear equation of state)
     rho0 = 1025.0
@@ -170,10 +217,11 @@ function compute_hydrodynamic_diagnostics(
 
             k_lo = (k > 1 && !isnan(rho[i, j, k_prev_nom])) ? k_prev_nom : k
             k_hi = (k < nz && !isnan(rho[i, j, k_next_nom])) ? k_next_nom : k
-            dz = Float64(depths[k_hi] - depths[k_lo])
+            dz = Float64(z_depths[k_hi] - z_depths[k_lo])
 
             if k_hi > k_lo && abs(dz) >= 1e-6
-                # Depths ascend from negative bottom to 0 at surface, so dz > 0.
+                # The gradient is taken with the signed Δz, so Δρ/Δz -- and N² -- is
+                # the same whether the axis is deepest-first or surface-first.
                 drho = rho[i, j, k_hi] - rho[i, j, k_lo]
                 N2[i, j, k] = -(9.81 / rho0) * (drho / dz)
 
@@ -207,7 +255,7 @@ function compute_hydrodynamic_diagnostics(
     using_native_mixing = !isnothing(native_κ) || !isnothing(native_ν)
 
     for k in 1:nz
-        z_m = Float64(depths[k])
+        z_m = Float64(z_depths[k])
         surf_mix = 0.015 * exp(z_m / 25.0)
 
         for j in 1:ny, i in 1:nx
@@ -239,7 +287,7 @@ function compute_hydrodynamic_diagnostics(
     end
 
     # Relative vorticity ζ at surface level
-    k_surf = argmin(abs.(Float64.(depths)))
+    k_surf = argmin(abs.(z_depths))
     vort = fill(NaN, nx, ny)
     planar_flag = something(is_planar, maximum(abs, lons) > 360.0 || maximum(abs, lats) > 90.0)
     r_earth = 6.371e6
@@ -345,8 +393,10 @@ The seabed out of a store's root attributes.
 
 Two forms are read. The one a run writes is flat -- the matrix's values in column-major
 order -- with the shape in `bottom_height_shape`; that is reshaped back to the matrix it
-was. A nested form is also accepted, as a list of rows, for a store written some other
-way. The two are told apart by whether the first element is a number.
+was. A nested form is also accepted, for a store written some other way: a list of
+columns (Zarr's convention for a Julia matrix) unless `expected_size` shows it is a list
+of rows, which is the transpose. The two forms are told apart by whether the first
+element is a number.
 
 `expected_size` is a cross-check on the result, not a source of it: a seabed of the
 wrong shape is rejected rather than returned, because a figure that masks a model field
@@ -366,13 +416,26 @@ function _seabed_from_attrs(attrs; expected_size::Union{Nothing, Tuple{Int, Int}
         length(raw) == prod(shape) || return nothing
         reshape(Float64.(collect(raw)), shape[1], shape[2])
     else
-        # Nested: read as a list of rows.
-        n_lon = length(raw)
-        n_lat = length(raw[1])
-        (n_lon == 0 || n_lat == 0) && return nothing
-        m = Matrix{Float64}(undef, n_lon, n_lat)
-        for i in 1:n_lon, j in 1:n_lat
-            m[i, j] = Float64(raw[i][j])
+        # Nested: raw is (outer, inner). Zarr's attribute writer gives a Julia matrix
+        # as a list of columns, so outer is [i_lon] and inner [j_lat]; a list of rows
+        # is the transpose. `expected_size` decides when the two differ, otherwise
+        # the column convention is assumed.
+        n_out = length(raw)
+        n_in = length(raw[1])
+        (n_out == 0 || n_in == 0) && return nothing
+        rows_first = !isnothing(expected_size) &&
+                     (n_out, n_in) == expected_size &&
+                     (n_out, n_in) != reverse(expected_size)
+        m = rows_first ?
+            Matrix{Float64}(undef, n_out, n_in) :
+            Matrix{Float64}(undef, n_in, n_out)
+        for a in 1:n_out, b in 1:n_in
+            val = Float64(raw[a][b])
+            if rows_first
+                m[a, b] = val
+            else
+                m[b, a] = val
+            end
         end
         m
     end
@@ -587,6 +650,9 @@ This is the central data extraction utility that handles multiple input formats:
 # Outputs
 - `NamedTuple` containing:
   - `lons`, `lats`, `depths`: Grid coordinate vectors (longitude °E, latitude °N, depth m).
+    `depths` keeps the source's vertical order: deepest-first for a run store (the
+    store's depth axis is the model's own), surface-first for the synthetic fallback.
+    Selection resolves depth by magnitude, so both orders are valid input.
   - `times`, `time_seconds`: Available timestamps and resolved snapshot time.
   - `depth_index`, `depth_m`: Resolved vertical level index and depth in meters.
   - `u`, `v`, `w`, `speed`: Velocity fields at target depth (m/s, m/s, m/s, m/s).
@@ -597,7 +663,8 @@ This is the central data extraction utility that handles multiple input formats:
   - `diffusion`, `viscosity`: Turbulent diffusivities at target depth (m²/s).
   - `richardson_number`: Gradient Richardson number at target depth (dimensionless).
   - `vorticity`: Relative vorticity at target depth (s⁻¹).
-  - `elevation`, `bathymetry`: Surface elevation and seafloor depth (m).
+  - `elevation`, `bathymetry`: Surface elevation and seafloor depth (m), or `nothing`
+    when the source carries neither.
 
 # Notes
 - For JLD2 files: extracts the full 3D fields at the resolved time snapshot, then interpolates
@@ -753,8 +820,10 @@ function extract_hydrodynamic_dataset(
                 collect(range(-600.0, 0.0, length = Nz))
             end
 
-            # Extract tracers and de-halo if necessary
-            raw_T = has_T ? Float64.(file["timeseries/T/$(key_sel)"]) : fill(4.5, Nx, Ny, Nz)
+            # Extract tracers and de-halo if necessary. A tracer the archive does not
+            # carry is NaN, not a plausible constant: a filled 4.5 °C would read as an
+            # observation the run never made.
+            raw_T = has_T ? Float64.(file["timeseries/T/$(key_sel)"]) : fill(NaN, Nx, Ny, Nz)
             T_j = if size(raw_T) == (Nx, Ny, Nz)
                 raw_T
             elseif all(size(raw_T) .>= (Nx + 2 * Hx, Ny + 2 * Hy, Nz + 2 * Hz))
@@ -804,7 +873,7 @@ function extract_hydrodynamic_dataset(
 
             has_w = haskey(file, "timeseries/w")
             w_j = if !has_w
-                zeros(Nx, Ny, Nz)
+                fill(NaN, Nx, Ny, Nz)
             else
                 raw_w = Float64.(file["timeseries/w/$(key_sel)"])
                 if size(raw_w) == (Nx, Ny, Nz)
@@ -821,7 +890,7 @@ function extract_hydrodynamic_dataset(
 
             has_eta = haskey(file, "timeseries/η")
             elev_j = if !has_eta
-                zeros(Nx, Ny)
+                nothing
             else
                 raw_eta = Float64.(file["timeseries/η/$(key_sel)"])
                 if size(raw_eta) == (Nx, Ny)
@@ -942,10 +1011,10 @@ function extract_hydrodynamic_dataset(
         # `compute_hydrodynamic_diagnostics` handles and the figures render as no data. A
         # value fabricated here would read as observed.
         field(name) = if haskey(ds.variables, name)
-            arr = ds.variables[name].data
-            ndims(arr) == 4 ? Array{Float64}(arr[:, :, :, m_sel]) :
-            ndims(arr) == 3 ? Array{Float64}(arr[:, :, m_sel]) :
-            Array{Float64}(arr)
+            var = ds.variables[name]
+            # Slice by the declared time axis, not by rank: a 3-D variable is not
+            # necessarily (lon, lat, time).
+            ndims(var.data) >= 3 ? _select_time(var, m_sel) : Array{Float64}(var.data)
         else
             nothing
         end
@@ -1101,14 +1170,16 @@ function extract_hydrodynamic_dataset(
         ny_in = length(in_lats)
         nz_in = length(in_depths)
 
-        in_u = get_field((:u, :u_velocity, :u_mean), zeros(Float64, nx_in, ny_in, nz_in))
-        in_v = get_field((:v, :v_velocity, :v_mean), zeros(Float64, nx_in, ny_in, nz_in))
-        in_w = get_field((:w, :w_velocity), zeros(Float64, nx_in, ny_in, nz_in))
-        in_t = get_field((:temperature, :T, :temp), fill(4.5, nx_in, ny_in, nz_in))
+        # A field the record does not carry is NaN (or `nothing` where the consumer
+        # already handles absence), never a constant that would read as an observation.
+        in_u = get_field((:u, :u_velocity, :u_mean), fill(NaN, nx_in, ny_in, nz_in))
+        in_v = get_field((:v, :v_velocity, :v_mean), fill(NaN, nx_in, ny_in, nz_in))
+        in_w = get_field((:w, :w_velocity), fill(NaN, nx_in, ny_in, nz_in))
+        in_t = get_field((:temperature, :T, :temp), fill(NaN, nx_in, ny_in, nz_in))
         in_s = get_field((:salinity, :S, :sal), nothing)
         in_κ = get_field((:diffusion, :kappa, :κ), nothing)
         in_ν = get_field((:viscosity, :nu, :ν), nothing)
-        in_elev = get_field((:elevation, :η, :eta, :ssh), zeros(Float64, nx_in, ny_in))
+        in_elev = get_field((:elevation, :η, :eta, :ssh), nothing)
         in_bathy = get_field((:bathymetry, :bathy, :elevation_bottom), nothing)
 
         # Handle 4D time slices if present
@@ -1142,7 +1213,7 @@ function extract_hydrodynamic_dataset(
         elseif ndims(in_elev) == 4
             Float64.(in_elev[:, :, 1, min(t_sub, size(in_elev, 4))])
         else
-            fill(0.0, nx_in, ny_in)
+            fill(NaN, nx_in, ny_in)
         end
 
         times_arr = get_field((:times, :t), [something(time_seconds, 0.0)])

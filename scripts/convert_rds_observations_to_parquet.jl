@@ -17,6 +17,10 @@ Unified Parquet schema:
 
 Usage:
     julia --project=. scripts/convert_rds_observations_to_parquet.jl <inputs_dir>
+
+The R installation is located on `PATH`, or from the `RSCRIPT` (executable) and
+`R_HOME` (installation root) environment variables, before the Windows default
+`C:\\Program Files\\R`.
 """
 
 using DataFrames
@@ -27,17 +31,37 @@ using Tethys.Parquet2
 function _find_rscript()::String
     p = Sys.which("Rscript")
     !isnothing(p) && return p
-    if Sys.iswindows()
-        r_root = raw"C:\Program Files\R"
-        if isdir(r_root)
-            vers = sort(readdir(r_root); rev = true)
-            for v in vers
-                cand = joinpath(r_root, v, "bin", "x64", "Rscript.exe")
+    # Explicit configuration first: RSCRIPT names the executable, R_HOME the
+    # installation root. The Windows default is only a last resort.
+    rscript_env = strip(get(ENV, "RSCRIPT", ""))
+    if !isempty(rscript_env)
+        isfile(rscript_env) || error(
+            "RSCRIPT=$(rscript_env) is set but does not name an existing executable."
+        )
+        return rscript_env
+    end
+    roots = String[]
+    r_home = strip(get(ENV, "R_HOME", ""))
+    isempty(r_home) || push!(roots, r_home)
+    Sys.iswindows() && push!(roots, raw"C:\Program Files\R")
+    for r_root in roots
+        isdir(r_root) || continue
+        for v in sort(readdir(r_root); rev = true)
+            for cand in (joinpath(r_root, v, "bin", "x64", "Rscript.exe"),
+                         joinpath(r_root, v, "bin", "Rscript.exe"))
                 isfile(cand) && return cand
             end
         end
+        # R_HOME may itself be a versioned installation directory.
+        for cand in (joinpath(r_root, "bin", "x64", "Rscript.exe"),
+                     joinpath(r_root, "bin", "Rscript.exe"))
+            isfile(cand) && return cand
+        end
     end
-    error("Rscript executable not found on PATH or in C:\\Program Files\\R.")
+    error(
+        "Rscript executable not found on PATH, in RSCRIPT/R_HOME, or in " *
+        "C:\\Program Files\\R."
+    )
 end
 
 function _export_rds_to_csv(
@@ -105,6 +129,45 @@ function _export_rds_to_csv(
     return nothing
 end
 
+"""
+    _split_csv_line(line::AbstractString) -> Vector{String}
+
+Split one CSV record on commas, honouring double-quoted fields and `""` escapes
+inside them, so a quoted comma in `source` does not shift every later column.
+"""
+function _split_csv_line(line::AbstractString)::Vector{String}
+    fields = String[]
+    io = IOBuffer()
+    in_quotes = false
+    i = firstindex(line)
+    while i <= lastindex(line)
+        c = line[i]
+        if in_quotes
+            if c == '"'
+                nxt = nextind(line, i)
+                if nxt <= lastindex(line) && line[nxt] == '"'
+                    write(io, '"')
+                    i = nxt
+                else
+                    in_quotes = false
+                end
+            else
+                write(io, c)
+            end
+        elseif c == '"'
+            in_quotes = true
+        elseif c == ','
+            push!(fields, String(take!(io)))
+        else
+            write(io, c)
+        end
+        i = nextind(line, i)
+    end
+    in_quotes && error("Unterminated quoted field in CSV line: $(line)")
+    push!(fields, String(take!(io)))
+    return fields
+end
+
 function _csv_to_parquet(csv_path::String, pq_path::String)::Int
     lines = readlines(csv_path)
     n = max(0, length(lines) - 1)
@@ -120,7 +183,7 @@ function _csv_to_parquet(csv_path::String, pq_path::String)::Int
     for idx in 2:length(lines)
         line = lines[idx]
         isempty(line) && continue
-        parts = split(line, ',')
+        parts = _split_csv_line(line)
         length(parts) >= 8 || continue
         k += 1
         lons[k] = parse(Float64, parts[1])

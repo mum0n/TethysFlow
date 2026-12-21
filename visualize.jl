@@ -19,6 +19,7 @@ using CairoMakie
 using Dates
 using Statistics
 using Tethys
+using TethysBathy
 
 const SUPPORTED_VARIABLES = (
     :temperature,
@@ -98,20 +99,18 @@ function _store_interval_count(ds)
     haskey(ds.coords, :time) || return 0
     times = collect(ds.coords[:time].data)
     isempty(times) && return 0
-    if eltype(times) <: DateTime
-        return length(times)
-    end
-    t_vals = Float64.(times)
-    # Untouched Zarr templates initialize time to [1.0, 2.0, ..., nt] or NaN/-1.0
+    # One rule for a written slot, shared with the driver's `_count_written_intervals`:
+    # finite, non-negative, not the 1-based index placeholder of an untouched template,
+    # and strictly later than the previous written slot. A DateTime axis is compared in
+    # seconds since the Unix epoch, where the numeric placeholder `Float64(i)` is the
+    # DateTime `1970-01-01 + i s`.
+    t_vals = eltype(times) <: DateTime ?
+        Float64.(Dates.datetime2unix.(times)) : Float64.(times)
     n = 0
     prev = -Inf
     for i in eachindex(t_vals)
         t = t_vals[i]
-        (!isfinite(t) || t < 0.0) && break
-        if i == 1 && length(t_vals) > 1 && t == 1.0 && t_vals[2] == 2.0
-            return 0
-        end
-        t <= prev && break
+        (isfinite(t) && t >= 0.0 && t != Float64(i) && t > prev) || break
         n = i
         prev = t
     end
@@ -120,16 +119,23 @@ end
 
 function _extract_bathymetry(ds, nx::Int, ny::Int)
     if haskey(ds.variables, "bathymetry")
-        return Float64.(Array(ds.variables["bathymetry"].data))
+        mat = Float64.(Array(ds.variables["bathymetry"].data))
+        size(mat) == (nx, ny) || error(
+            "Store bathymetry has shape $(size(mat)), expected $(nx)×$(ny).")
+        return mat
     elseif haskey(ds.attrs, "bottom_height")
         bh = Float64.(collect(ds.attrs["bottom_height"]))
+        isempty(bh) && return nothing
         shp = haskey(ds.attrs, "bottom_height_shape") ?
               Int.(collect(ds.attrs["bottom_height_shape"])) : [nx, ny]
-        if length(bh) == shp[1] * shp[2]
-            return reshape(bh, shp[1], shp[2])
-        end
+        length(bh) == shp[1] * shp[2] || error(
+            "Store bottom_height has $(length(bh)) values for declared shape $(shp).")
+        return reshape(bh, shp[1], shp[2])
     end
-    return fill(-1000.0, nx, ny)
+    # No seabed is not a flat sea floor: a constant sentinel carries no bathymetric
+    # information, and masking against one would treat every point as wet ocean.
+    # Callers receive `nothing` and draw without seabed masking.
+    return nothing
 end
 
 function _load_coastline(store_path::AbstractString)
@@ -137,11 +143,14 @@ function _load_coastline(store_path::AbstractString)
     if isfile(run_parquet)
         return Tethys.load_coastline_polygons(run_parquet)
     end
-    cand = joinpath(dirname(dirname(store_path)), "coastline.geojson")
-    if isfile(cand)
-        return Tethys.load_coastline_polygons(cand)
+    # `load_coastline_polygons` reads GeoParquet only; a `.geojson` path is not a
+    # coastline this reader can open.
+    sibling_parquet = joinpath(dirname(dirname(store_path)), "coastline.parquet")
+    if isfile(sibling_parquet)
+        return Tethys.load_coastline_polygons(sibling_parquet)
     end
-    return Tethys.SCOTIAN_SHELF_COASTLINE
+    # The region's bundled rings: the same offline fallback the package code uses.
+    return TethysBathy.bundled_coastline()
 end
 
 function _filter_coastline_bbox(polys, lon_min::Real, lon_max::Real, lat_min::Real, lat_max::Real)
@@ -219,7 +228,7 @@ function _build_projected_map(
     lons_geo::Vector{Float64},
     lats_geo::Vector{Float64},
     depths::Vector{Float64},
-    bathy::Matrix{Float64},
+    bathy::Union{Nothing, Matrix{Float64}},
     sample_3d::Array{Float64, 3},
     proj,
     closed_polys;
@@ -236,8 +245,10 @@ function _build_projected_map(
     k_surf = argmin(abs.(depths))
     for j in 1:ny_g, i in 1:nx_g
         any(k -> isfinite(sample_3d[i, j, k]), 1:nz) || continue
-        b = bathy[i, j]
-        (!isfinite(b) || b >= 0.0) && continue
+        if bathy !== nothing
+            b = bathy[i, j]
+            (!isfinite(b) || b >= 0.0) && continue
+        end
         xm, ym = Tethys.project_forward(proj, lons_geo[i], lats_geo[j])
         xk, yk = xm * 1e-3, ym * 1e-3
         xk < x_lo && (x_lo = xk)
@@ -245,7 +256,7 @@ function _build_projected_map(
         yk < y_lo && (y_lo = yk)
         yk > y_hi && (y_hi = yk)
     end
-    isfinite(x_lo) || error("No finite wet ocean points found in Zarr store.")
+    isfinite(x_lo) || error("No finite ocean points found in Zarr store.")
 
     # Slight 1% inset to trim jagged rotated corners while keeping full shelf
     dx_span = x_hi - x_lo
@@ -280,19 +291,27 @@ function _build_projected_map(
         wy[ii, jj] = fj - ja
         valid[ii, jj] = true
 
-        # Land check: bathymetry >= 0 at nearest wet/dry corners OR inside coastline polygon
-        b_near = max(bathy[ia, ja], bathy[ia + 1, ja], bathy[ia, ja + 1], bathy[ia + 1, ja + 1])
+        # Land check: bathymetry >= 0 at nearest wet/dry corners OR inside coastline
+        # polygon. Without a seabed only the coastline can say where land is.
         on_poly = !isempty(closed_polys) && Tethys.is_point_on_land(lon, lat; coastline = closed_polys)
-        if !isfinite(b_near) || b_near >= 0.0 || on_poly
+        if bathy !== nothing
+            b_near = max(bathy[ia, ja], bathy[ia + 1, ja], bathy[ia, ja + 1], bathy[ia + 1, ja + 1])
+            if !isfinite(b_near) || b_near >= 0.0 || on_poly
+                land[ii, jj] = true
+            end
+        elseif on_poly
             land[ii, jj] = true
         end
     end
 
-    # Precompute deepest wet k index on the geographic grid
+    # Precompute the deepest finite k index on the geographic grid. The store's
+    # depth axis is the model's own, deepest first, but the deepest level is chosen
+    # by z rather than by index, so either ordering gives the same answer. Without a
+    # seabed there is no wet/dry test: the deepest finite value is the bottom.
     k_bot = zeros(Int, nx_g, ny_g)
     for j in 1:ny_g, i in 1:nx_g
-        b = bathy[i, j]
-        (!isfinite(b) || b >= 0.0) && continue
+        b = bathy === nothing ? -Inf : bathy[i, j]
+        (bathy !== nothing && (!isfinite(b) || b >= 0.0)) && continue
         best_k = 0
         best_z = Inf
         for k in 1:nz
@@ -313,7 +332,7 @@ function _slice_and_project(
     arr3d::AbstractArray{<:Real, 3},
     pmap::ProjectedGridMap,
     depths::Vector{Float64},
-    bathy::Matrix{Float64},
+    bathy::Union{Nothing, Matrix{Float64}},
     k_fixed::Int,
     is_bottom::Bool
 )::Matrix{Float64}
@@ -327,8 +346,8 @@ function _slice_and_project(
     else
         z_neg = depths[k_fixed] > 0 ? -depths[k_fixed] : depths[k_fixed]
         @inbounds for j in 1:ny_g, i in 1:nx_g
-            b = bathy[i, j]
-            if isfinite(b) && b < 0.0 && z_neg > b
+            b = bathy === nothing ? -Inf : bathy[i, j]
+            if (bathy === nothing || (isfinite(b) && b < 0.0)) && z_neg > b
                 v = Float64(arr3d[i, j, k_fixed])
                 isfinite(v) && (geo2d[i, j] = v)
             end
@@ -430,7 +449,8 @@ function _format_timestamp(t)
 end
 
 function _read_projected_frame(ds, var_sym::Symbol, idx::Int, pmap::ProjectedGridMap,
-                               depths::Vector{Float64}, bathy::Matrix{Float64},
+                               depths::Vector{Float64},
+                               bathy::Union{Nothing, Matrix{Float64}},
                                k_fixed::Int, is_bottom::Bool)
     if var_sym === :speed || var_sym === :flow
         u_raw = ds.variables["u"].data[:, :, :, idx]

@@ -104,8 +104,11 @@ end
 
 GPU-adaptable discrete top `FluxBoundaryCondition` evaluator combining a base
 surface heat flux `base_flux(x, y, t, T_s)` with spatially and seasonally varying
-Haney SST restoring toward the surface slice of `target_field`, plus optional
-sea-ice thermal insulation when `h_ice` is present.
+Haney SST restoring toward the surface slice of `target_field` (active when it is
+supplied and `lambda > 0`), plus sea-ice thermal insulation when `h_ice` is
+present. The insulation factor `1 - 0.7 a_ice` is applied to the summed bulk and
+Haney terms, so ice cover damps the restoring exactly as it damps the bulk
+exchange.
 """
 struct FieldHaneySurfaceFlux{F, A, H} <: Function
     base_flux::F
@@ -141,12 +144,13 @@ Adapt.adapt_structure(to, f::FieldHaneySurfaceFlux) =
     T_s = Float64(@inbounds model_fields.T[i, j, nz])
     q_base = Float64(f.base_flux(x, y, clock.time, T_s))
 
+    insulation = 1.0
     if !isnothing(f.h_ice)
         hi = Float64(@inbounds f.h_ice[i, j])
         if hi > 0.0
             a_ice = min(1.0, hi / f.h_crit)
-            # Insulate turbulent and radiative air-sea exchange under fractional ice cover
-            q_base *= (1.0 - 0.7 * a_ice)
+            # Insulate turbulent, radiative and Haney restoring exchange under ice cover.
+            insulation = 1.0 - 0.7 * a_ice
         end
     end
 
@@ -158,7 +162,7 @@ Adapt.adapt_structure(to, f::FieldHaneySurfaceFlux) =
         end
     end
 
-    return -(q_base + q_haney) / f.rho0_cp
+    return -insulation * (q_base + q_haney) / f.rho0_cp
 end
 
 """
@@ -169,9 +173,12 @@ gentle surface salinity (SSS) restoring toward the surface slice of `target_fiel
 ```math
 F_S^{\\text{top}} = -v_p (S_{\\text{target}} - S_{\\text{surf}})
 ```
-where `piston_velocity = H_ml / tau_sss` (m s⁻¹) and Oceananigans' upward-positive
-top flux convention yields `∂S/∂t > 0` when `S_surf < S_target` and freshening
-(`∂S/∂t < 0`) when `S_surf > S_target`.
+where `piston_velocity = Δz_top / τ_sss` (m s⁻¹), `Δz_top` being the thickness of
+the surface cell the flux is applied to. The flux enters that cell divided by
+`Δz_top`, so the surface salinity relaxes with e-folding time exactly `τ_sss`
+(not `τ_sss·Δz_top/10`, which a fixed 10 m mixed-layer assumption would give).
+Oceananigans' upward-positive top flux convention yields `∂S/∂t > 0` when
+`S_surf < S_target` and freshening (`∂S/∂t < 0`) when `S_surf > S_target`.
 """
 struct FieldSalinityRestoringFlux{A} <: Function
     target_field::A
@@ -207,6 +214,14 @@ struct IceAttenuatedStress{F, H} <: Function
     attenuation::Float64
 end
 
+# A boundary face `i` sits between cell centres `i-1` and `i`, while `h_ice` is stored
+# at centres. The face samples the centre on its right, and the last face (`i = n+1`)
+# samples the last centre `n`; the mapping is written out so it is single-valued and
+# does not depend on the edge behaviour of `clamp`.
+@inline function _face_to_center_index(i, n)
+    return i < 1 ? 1 : (i > n ? n : i)
+end
+
 Oceananigans.Architectures.on_architecture(
     to::Oceananigans.Architectures.AbstractArchitecture,
     s::IceAttenuatedStress
@@ -230,8 +245,8 @@ Adapt.adapt_structure(to, s::IceAttenuatedStress) =
     tau_val = s.base_stress isa Number ? Float64(s.base_stress) :
               Float64(s.base_stress(x, y, clock.time))
     if !isnothing(s.h_ice)
-        ii = min(max(i, 1), size(s.h_ice, 1))
-        jj = min(max(j, 1), size(s.h_ice, 2))
+        ii = _face_to_center_index(i, size(s.h_ice, 1))
+        jj = _face_to_center_index(j, size(s.h_ice, 2))
         hi = Float64(@inbounds s.h_ice[ii, jj])
         if hi > 0.0
             a_ice = min(1.0, hi / s.h_crit)
@@ -248,6 +263,15 @@ Mutable 0-layer thermodynamic sea-ice state (Semtner formulation) attached to a
 model via `_MODEL_SEA_ICE`. Tracks 2D ice thickness `h_ice` (m) on the model
 architecture and conserves heat and salt during freezing, brine rejection, and
 spring melting.
+
+`h_ice` lives outside the model's prognostic fields, so Oceananigans'
+`Checkpointer` does not serialise it: after a restart the ice cover begins at
+zero, and only `last_update_time` is carried over (from the checkpoint clock, in
+`setup_hydrodynamic_simulation`). A restart therefore loses the ice state even
+though the ocean state is exact; the first thermodynamic update is limited to
+one update interval so that the lost history cannot be integrated in a single
+callback. `h_max` caps ice growth; when the cap is reached the remaining
+supercooling stays in the surface cell rather than being converted to heat.
 """
 mutable struct ThermodynamicSeaIceState{A <: AbstractMatrix{Float32}}
     h_ice::A
@@ -262,6 +286,13 @@ mutable struct ThermodynamicSeaIceState{A <: AbstractMatrix{Float32}}
     tau_melt::Float64
 end
 
+# The callback interval of the thermodynamic update. Shared with the callback
+# registered in `setup_hydrodynamic_simulation`, and used to bound a first update
+# after a restart whose elapsed time is not known.
+const _SEA_ICE_UPDATE_INTERVAL = 3600.0
+
+# `h_ice` is deliberately not a model field (it is not part of the hydrodynamic
+# state), which is why it is not checkpointed; see `ThermodynamicSeaIceState`.
 const _MODEL_SEA_ICE = WeakKeyDict{Any, ThermodynamicSeaIceState}()
 
 function _init_sea_ice_state(grid; rho0::Real = 1025.0)
@@ -271,7 +302,11 @@ function _init_sea_ice_state(grid; rho0::Real = 1025.0)
     nx, ny, nz = size(cpu_g)
     z_top = Float64(Oceananigans.Grids.znode(1, 1, nz + 1, cpu_g, Center(), Center(), Face()))
     z_bot = Float64(Oceananigans.Grids.znode(1, 1, nz, cpu_g, Center(), Center(), Face()))
-    dz_top = max(z_top - z_bot, 0.5)
+    dz_top = z_top - z_bot
+    dz_top > 0.0 || error(
+        "The surface cell of the $(nz)-level grid has non-positive thickness " *
+        "$(dz_top) m; sea ice cannot be initialised on it."
+    )
     h_arr = Oceananigans.Architectures.on_architecture(arch, zeros(Float32, nx, ny))
     return ThermodynamicSeaIceState(
         h_arr, 0.0, dz_top, 917.0, 3.34e5, 4.0, Float64(rho0), 3991.0, 3.0, 86400.0
@@ -283,9 +318,16 @@ end
 
 Advance the 0-layer thermodynamic sea-ice state attached to `sim.model` over the
 elapsed interval since the previous update. Freezes supercooled surface water
-back to `seawater_freezing_temperature(S)` with brine rejection, and melts
+toward `seawater_freezing_temperature(S)` with brine rejection, and melts
 existing ice when `T_surf > T_freeze` with latent-heat cooling and meltwater
-freshening.
+mixing.
+
+Both branches update the surface heat budget with the ice that actually formed or
+melted: growth is capped by `h_max` without warming the cell past what the grown
+ice can account for, and melting uses the exact salt-conserving meltwater mixing
+so no salinity floor is needed. The interval is limited to one
+`_SEA_ICE_UPDATE_INTERVAL`; after a restart, where `h_ice` is lost, this prevents
+the whole elapsed run from being integrated in one callback.
 """
 function update_sea_ice!(sim)
     model = sim.model
@@ -294,7 +336,9 @@ function update_sea_ice!(sim)
     (:T in keys(model.tracers) && :S in keys(model.tracers)) || return nothing
 
     t_now = Float64(model.clock.time)
-    dt = max(t_now - state.last_update_time, 0.0)
+    # A clock that moved backwards leaves no valid interval to integrate.
+    state.last_update_time > t_now && (state.last_update_time = t_now)
+    dt = min(t_now - state.last_update_time, _SEA_ICE_UPDATE_INTERVAL)
     dt <= 0.0 && return nothing
 
     grid = model.grid
@@ -319,27 +363,34 @@ function update_sea_ice!(sim)
         hi = Float64(h_host[i, j])
 
         if t_val < t_f
-            # Freezing: clamp T_surf to T_f, grow ice, and reject brine
+            # Freezing: grow ice and reject brine. Only the heat released by the ice
+            # that can still form is removed from the cell, so the `h_max` cap cannot
+            # create heat: at the cap the cell stays supercooled (no sink) instead of
+            # being clamped to the freezing point.
             dh = (rho_cp_dz * (t_f - t_val)) / rho_Lf
             dh_eff = min(dh, max(0.0, state.h_max - hi))
-            h_host[i, j] = Float32(hi + dh_eff)
-            T_surf[i, j] = t_f
             if dh_eff > 0.0
+                h_host[i, j] = Float32(hi + dh_eff)
+                T_surf[i, j] = t_val + (rho_Lf * dh_eff) / rho_cp_dz
                 ds = max(0.0, s_val - state.S_ice) * (state.rho_ice / state.rho0) *
                      (dh_eff / dz_top)
                 S_surf[i, j] = s_val + ds
+                changed = true
             end
-            changed = true
         elseif hi > 0.0 && t_val > t_f
-            # Melting: absorb latent heat from ocean surface and inject freshwater
+            # Melting: absorb latent heat from the ocean surface and mix meltwater in.
+            # The salinity update is the exact conservative mixing
+            #     S' = (S Δz + S_ice Δh ρ_ice/ρ₀) / (Δz + Δh ρ_ice/ρ₀),
+            # of which the previous (S - S_ice) Δh ρ_ice/(ρ₀ Δz) was the small-melt
+            # limit. It cannot drive S negative, so no floor (and no silently
+            # discarded salt) is needed.
             dh_pot = (rho_cp_dz * (t_val - t_f)) / rho_Lf
             dh_melt = min(hi, dh_pot * melt_frac)
             if dh_melt > 0.0
+                fw = (state.rho_ice / state.rho0) * dh_melt
                 h_host[i, j] = Float32(max(0.0, hi - dh_melt))
                 T_surf[i, j] = t_val - (rho_Lf * dh_melt) / rho_cp_dz
-                ds = max(0.0, s_val - state.S_ice) * (state.rho_ice / state.rho0) *
-                     (dh_melt / dz_top)
-                S_surf[i, j] = max(0.5, s_val - ds)
+                S_surf[i, j] = (s_val * dz_top + state.S_ice * fw) / (dz_top + fw)
                 changed = true
             end
         end

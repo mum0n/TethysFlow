@@ -4,7 +4,7 @@ This reference documents the public Julia API of `TethysFlow`, the on-disk schem
 
 ## Module Overview
 
-`TethysFlow` exports functions across six areas:
+`TethysFlow` provides functions across six areas. Names below are called as `TethysFlow.name` unless `src/TethysFlow.jl` exports them:
 
 - **Configuration**: `load_configuration`, `save_configuration`, `get_default_configuration`, `configuration_to_options`, `options_to_configuration`, `to_hydrodynamic_config`, `resolve_config_name`, `study_domain_ranges`, `embedding_domain_ranges`, `HydrodynamicOptions`, `HydrodynamicConfig`.
 - **Pipeline Segments**: `run_segment_data`, `run_segment_grid`, `run_segment_model`, `run_segment_simulation`, `run_segment_viz`.
@@ -58,7 +58,7 @@ Each segment returns a `NamedTuple`:
 - `run_segment_data`: `(tau_x, tau_y, projected_wind_file, wind_file, ...)`
 - `run_segment_grid`: `(immersed_grid, projection, ...)`
 - `run_segment_model`: `(model, ...)`
-- `run_segment_simulation`: `(simulation, output_store, ...)`
+- `run_segment_simulation`: `(simulation, output_path, checkpoint_path)`
 
 ---
 
@@ -72,7 +72,7 @@ The primary handover product between `TethysFlow` and downstream packages is a d
 
 - **`lon`** (1D `Float64`, degrees east): Cell-center longitudes on the geographic output grid.
 - **`lat`** (1D `Float64`, degrees north): Cell-center latitudes on the geographic output grid.
-- **`depth` / `z`** (1D `Float64`, meters): Cell-center vertical coordinates (`z <= 0`, surface to `max_save_depth`).
+- **`depth` / `z`** (1D `Float64`, meters): Cell-center vertical coordinates (`z <= 0`) in the model's native k order: index 1 is the deepest level and the last index is the surface. Levels below the immersed seabed are masked to `NaN`.
 - **`time`** (1D `Float64` or `DateTime`): Written snapshot timestamps after `spinup_hours`.
 
 #### Variables
@@ -82,19 +82,16 @@ The primary handover product between `TethysFlow` and downstream packages is a d
 - **`w`** (`lon × lat × depth × time`, $\text{m s}^{-1}$): Vertical velocity component (positive upward).
 - **`T`** (`lon × lat × depth × time`, $^\circ\text{C}$): Potential/conservative temperature.
 - **`S`** (`lon × lat × depth × time`, $\text{PSU}$): Practical/absolute salinity.
-- **`eta`** (`lon × lat × time`, $\text{m}$): Free-surface elevation (when present).
-- **`bathymetry` / `bottom_height`** (`lon × lat`, $\text{m}$): Seabed elevation ($z_{\text{bed}} \le 0$ for wet cells, $\ge 0$ for land).
+- **`eta`**: Free-surface elevation. It is not written by the Zarr output callback, which archives `u, v, w, T, S`; η exists only in the JLD2 restart archive.
+- **`bottom_height`**: Seabed elevation in metres, negative in the ocean and `>= 0` on land. It is a root attribute (with `bottom_height_shape`), not a Zarr variable.
 
-Dry land cells and sub-seabed cells ($z_k \le z_{\text{bed}}(i, j)$) are masked to `NaN` after reprojection.
+Dry land columns and sub-seabed cells ($z_k < z_{\text{bed}}(i, j)$, or any cell where $z_{\text{bed}} \ge 0$) are masked to `NaN` on the native grid before reprojection, and again after it.
 
 #### Root Metadata (`.zattrs` and `SimulationResult` Contract)
 
-The store root attributes record provenance and domain contract keys (`OCEAN_PARAMETER_KEYS` in `src/model/simulation_result.jl`), including:
-- `domain_lon`, `domain_lat`, `z_range`
-- `bathy_source`, `bathymetry_tier`
-- `realized_domain_lon`, `realized_domain_lat`, `realized_grid_spacing_lon`, `realized_grid_spacing_lat`
-- `simulation_start_time`, `simulation_end_time`
-- `bottom_height` (reprojected bathymetry matrix)
+The Zarr root attributes written by `TethysOutputCallback` record provenance and grid geometry: `title`, `created_utc`, `spinup_seconds`, `time_origin_iso`, `bottom_height` and `bottom_height_shape`, the CRS attributes, `grid_type`, `grid_units`, `source_grid_type`, `reprojected_to`, `rotation_deg`, `lon_center`, and `lat_center`.
+
+A separate handover record is defined in `src/model/simulation_result.jl` and read by `open_simulation_result`. Its contract keys (`OCEAN_PARAMETER_KEYS`) are `domain_lon`, `domain_lat`, `z_range`, `bathy_source`, `bathymetry_tier`, `realized_domain_lon`, `realized_domain_lat`, `realized_grid_spacing_lon`, `realized_grid_spacing_lat`, `ocean_parameters_resolved`, `simulation_start_time`, `simulation_end_time`, and `schema_version`. It is written by `write_simulation_result`; the CLI does not currently call the writer, so a store produced by `TethysFlowRun.jl` carries the Zarr attributes above but not the handover keys.
 
 ### 2. Extracted Slice Structure (`extract_hydrodynamic_dataset`)
 
@@ -109,11 +106,13 @@ ds = TethysFlow.extract_hydrodynamic_dataset(
 ```
 
 Returned fields:
-- `lons::Vector{Float64}`, `lats::Vector{Float64}`, `depths::Vector{Float64}` (also aliased as `lon`, `lat`, `z` in Zarr wrappers)
+- `lons::Vector{Float64}`, `lats::Vector{Float64}`, `depths::Vector{Float64}`
 - `u::Array{Float64, 3}`, `v::Array{Float64, 3}`, `w::Array{Float64, 3}`
-- `temperature::Array{Float64, 3}`, `salinity::Array{Float64, 3}` (also `T`, `S`)
+- `temperature::Array{Float64, 3}`, `salinity::Array{Float64, 3}`
 - `bathymetry::Matrix{Float64}`
 - `time_seconds::Float64`
+
+`T` and `S` are accepted as *input* aliases where a reader documents them; the returned record uses the long names above.
 
 ### 3. Derived Diagnostics (`compute_hydrodynamic_diagnostics`)
 
@@ -124,11 +123,7 @@ diag = TethysFlow.compute_hydrodynamic_diagnostics(
 )
 ```
 
-Computes 3D derived physical diagnostics (`NamedTuple`):
-- `rho`: Potential density ($\text{kg m}^{-3}$) via linear Boussinesq EOS (falls back to 35 PSU if `salinity === nothing`).
-- `N2`: Squared Brunt-Väisälä buoyancy frequency ($\text{s}^{-2}$).
-- `Ri`: Gradient Richardson number.
-- `zeta`: Vertical relative vorticity $\partial v / \partial x - \partial u / \partial y$ ($\text{s}^{-1}$).
+Computes derived physical diagnostics (`NamedTuple`): `density`, `stratification` ($N^2$, $\text{s}^{-2}$), `salinity_stratification`, `diffusion`, `viscosity`, `richardson` (gradient Richardson number), and `vorticity` ($\zeta = \partial v/\partial x - \partial u/\partial y$, $\text{s}^{-1}$), which is a 2-D field evaluated at the surface level only. Density uses a linear Boussinesq equation of state (35 PSU assumed if `salinity === nothing`); this is a diagnostic approximation, not the model's TEOS-10 equation of state.
 
 ---
 

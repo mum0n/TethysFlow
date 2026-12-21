@@ -489,16 +489,18 @@ function _fast_zarr_frame_2d(
         u_a = read_3d("u")
         v_a = read_3d("v")
         (isnothing(u_a) || isnothing(v_a)) && return nothing
-        return mask_level(hypot.(u_a, v_a), 100.0)
+        # The store carries SI velocities (m/s); the frame label and the fallback
+        # reader both use that unit, so no scaling happens here.
+        return mask_level(hypot.(u_a, v_a), 1.0)
     elseif variable in (:u, :u_velocity)
         a = read_3d("u")
-        return isnothing(a) ? nothing : mask_level(a, 100.0)
+        return isnothing(a) ? nothing : mask_level(a, 1.0)
     elseif variable in (:v, :v_velocity)
         a = read_3d("v")
-        return isnothing(a) ? nothing : mask_level(a, 100.0)
+        return isnothing(a) ? nothing : mask_level(a, 1.0)
     elseif variable in (:w, :vertical_velocity)
         a = read_3d("w")
-        return isnothing(a) ? nothing : mask_level(a, 1000.0)
+        return isnothing(a) ? nothing : mask_level(a, 1.0)
     elseif variable in (:elevation, :eta, :ssh)
         vname = haskey(zarr_ds.variables, "eta") ? "eta" :
                 (haskey(zarr_ds.variables, "elevation") ? "elevation" : "")
@@ -1420,30 +1422,48 @@ function _animation_source(hydrodynamics, variable::Symbol, frames::Int)
     keep = _decimated_indices(length(times), frames)
     data = Dict{Symbol, Array{Float64}}()
     grid_shape = (length(lons), length(lats), length(depths))
-    nt = length(times)
     for name in wanted
-        raw_var = ds.variables[name].data
-        nd = ndims(raw_var)
-        if nd == 4
-            arr = Array{Float64, 4}(undef, grid_shape..., length(keep))
-            for (m, i) in enumerate(keep)
-                (1 <= i <= size(raw_var, 4)) || error(
+        var = ds.variables[name]
+        nd = ndims(var.data)
+        if nd == 4 || nd == 3
+            # The time axis is the declared one, not whichever axis happens to be
+            # last: a variable's dimension record says where time lives.
+            t_axis = _time_axis(var.dims)
+            isnothing(t_axis) && error(
+                "Field $(name) in $(store) declares no time dimension among " *
+                "$([d.name for d in var.dims]); an interval cannot be selected by name.")
+            n_t = size(var.data, t_axis)
+            for i in keep
+                (1 <= i <= n_t) || error(
                     "Interval $(i) is declared by $(store)'s time axis but field $(name) has " *
-                    "$(size(raw_var, 4)) interval(s). The store and its time axis disagree.")
-                arr[:, :, :, m] = raw_var[:, :, :, i]
+                    "$(n_t) interval(s). The store and its time axis disagree.")
             end
-            data[Symbol(name)] = arr
-        elseif nd == 3
-            arr = Array{Float64, 3}(undef, grid_shape[1], grid_shape[2], length(keep))
-            for (m, i) in enumerate(keep)
-                (1 <= i <= size(raw_var, 3)) || error(
-                    "Interval $(i) is declared by $(store)'s time axis but field $(name) has " *
-                    "$(size(raw_var, 3)) interval(s). The store and its time axis disagree.")
-                arr[:, :, m] = raw_var[:, :, i]
+            first_slice = _select_time(var, keep[1])
+            if ndims(first_slice) == 3
+                size(first_slice) == grid_shape || error(
+                    "Field $(name) in $(store) selects to spatial shape " *
+                    "$(size(first_slice)), expected $(grid_shape).")
+                arr = Array{Float64, 4}(undef, grid_shape..., length(keep))
+                for (m, i) in enumerate(keep)
+                    arr[:, :, :, m] = _select_time(var, i)
+                end
+                data[Symbol(name)] = arr
+            elseif ndims(first_slice) == 2
+                size(first_slice) == grid_shape[1:2] || error(
+                    "Field $(name) in $(store) selects to shape $(size(first_slice)), " *
+                    "expected $(grid_shape[1:2]).")
+                arr = Array{Float64, 3}(undef, grid_shape[1], grid_shape[2], length(keep))
+                for (m, i) in enumerate(keep)
+                    arr[:, :, m] = _select_time(var, i)
+                end
+                data[Symbol(name)] = arr
+            else
+                error(
+                    "Field $(name) in $(store) selects to rank $(ndims(first_slice)) " *
+                    "once its time axis is dropped; expected 2-D or 3-D.")
             end
-            data[Symbol(name)] = arr
         elseif nd == 2
-            data[Symbol(name)] = repeat(Float64.(raw_var), 1, 1, length(keep))
+            data[Symbol(name)] = repeat(Float64.(var.data), 1, 1, length(keep))
         else
             error("Unsupported array rank $(nd) for $(name) in $(store)")
         end

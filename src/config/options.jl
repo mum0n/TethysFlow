@@ -30,7 +30,9 @@ tidal harmonics, air-sea heat fluxes, and Lagrangian snow crab
 - `tidal_u_amp::Float64`: Zonal tidal velocity amplitude in m/s.
 - `tidal_v_amp::Float64`: Meridional tidal velocity amplitude in m/s.
 - `sim_dt::Float64`: Initial hydrodynamic integration time step in seconds.
-- `sim_duration::Float64`: Total hydrodynamic simulation duration in seconds.
+- `sim_duration::Float64`: Hydrodynamic integration duration after spin-up, in seconds.
+  The run first integrates `spinup_hours` (warm-up, no archived output), then this long;
+  the total simulated time is `spinup_hours * 3600 + sim_duration`.
 - `adaptive_cfl::Bool`: Whether to adaptively modulate hydrodynamic time stepping.
 - `target_cfl::Float64`: Target CFL limit for the numerical wizard.
 - `n_particles::Int`: Number of Lagrangian larval particles to track.
@@ -51,11 +53,13 @@ tidal harmonics, air-sea heat fluxes, and Lagrangian snow crab
 - `fallback_to_cpu::Bool`: Whether a GPU request that cannot be honoured may degrade to CPU.
   Defaults to `false`, so the run fails loudly instead of quietly running somewhere other than
   where `use_gpu` said it would.
-- `interactive_map::Bool`: Whether to export interactive HTML5 Leaflet map.
-- `output_path::AbstractString`: Base path for simulation outputs. Extension determines format:
-  - `.zarr` or directory: Zarr storage via Tethys
-  - `.jld2`: Direct JLD2 file for hydrodynamic outputs
-  - No extension: treated as directory for JLD2 files (legacy behavior)
+- `output_dir::String`: The run's output directory. The Tethys store, checkpoints and the
+  `inputs/` cache are derived from it.
+- `output_path::AbstractString`: Legacy alias for `output_dir`, kept for configurations that
+  still carry the old file-style key. It is used only when `output_dir` is absent, and the two
+  must agree when both are set. `output_dir` is what a round-trip writes.
+- `max_current_speed::Union{Nothing, Float64}`: Soft horizontal-speed warning limit for the
+  stability watchdog, in m/s; `nothing` keeps its 5 m/s default.
 - `storage_backend::String`: Storage backend for larval data ("zarr" or "geoparquet").
 - `config_file::String`: Source configuration file path.
 - `inshore_depth::Float64`: Water depth at the landward edge of the domain in meters
@@ -136,7 +140,6 @@ struct HydrodynamicOptions
     spinup_hours             :: Float64
     divergence_velocity_limit :: Float64
     max_flow_snapshots       :: Int
-    allow_analytical_fallback :: Bool
     max_current_speed        :: Union{Nothing, Float64}
     n_particles              :: Int
     track_duration           :: Float64
@@ -154,7 +157,6 @@ struct HydrodynamicOptions
      ascent_target_depth      :: Float64
      use_gpu                  :: Bool
      fallback_to_cpu          :: Bool
-     interactive_map          :: Bool
      config_file              :: String
      seed                     :: Int
      hydro_model_file         :: String
@@ -292,11 +294,10 @@ struct HydrodynamicOptions
     anim_fps                 :: Int
     anim_format              :: String
     anim_depth               :: Union{Float64, Symbol}
-    anim_overlay_particles   :: Bool
     anim_output_path         :: String
     # Lateral boundary relaxation parameters (Price & Aumont 2011)
     boundary_method          :: Symbol   # :relaxation | :none
-    sponge_layer_width       :: Float64  # sponge buffer width (degrees)
+    sponge_layer_width       :: Float64  # sponge buffer width (metres)
     sponge_timescale         :: Float64  # relaxation timescale (s)
     tidal_relaxation_timescale :: Float64  # relaxation toward the prescribed tide (s)
     u_inflow                 :: Float64  # reference zonal inflow velocity (m/s)
@@ -367,7 +368,7 @@ function HydrodynamicOptions(;
     s2_v_amp              :: Real = 0.05,
     sim_dt                :: Real = 120.0,
     sim_duration          :: Real = 43200.0,
-    min_dt_seconds        :: Real = 2.0,
+    min_dt_seconds        :: Real = 5.0,
     adaptive_cfl          :: Bool = true,
     target_cfl            :: Real = 0.2,
     surface_heat_flux     :: Real = 50.0,
@@ -381,7 +382,6 @@ function HydrodynamicOptions(;
     spinup_hours          :: Real = 720.0,
     divergence_velocity_limit :: Real = 20.0,
     max_flow_snapshots    :: Int = 400,
-    allow_analytical_fallback :: Bool = false,
     max_current_speed     :: Union{Nothing, Real} = 3.0,
     n_particles           :: Int = 100,
     track_duration        :: Real = 86400.0 * 5,
@@ -399,10 +399,9 @@ function HydrodynamicOptions(;
     ascent_target_depth   :: Real = -10.0,
     use_gpu               :: Bool = false,
     fallback_to_cpu       :: Bool = false,
-    interactive_map       :: Bool = true,
-    output_path         :: AbstractString = joinpath("outputs", "particle_tracking.jld2"),
+    output_path           :: AbstractString = "",
     config_file           :: AbstractString = find_default_config_path(),
-    output_dir            :: AbstractString = "outputs",
+    output_dir            :: AbstractString = "",
     input_dir             :: AbstractString = "inputs",
     seed                  :: Int = 42,
     hydro_model_file      :: AbstractString = "",
@@ -456,10 +455,9 @@ function HydrodynamicOptions(;
     anim_fps                 :: Int = 10,
     anim_format              :: AbstractString = "mp4",
     anim_depth               :: Union{Real, Symbol} = -2.5,
-    anim_overlay_particles   :: Bool = false,
     anim_output_path         :: AbstractString = "",
     boundary_method          :: Symbol = :relaxation,
-    sponge_layer_width       :: Real = 0.35,
+    sponge_layer_width       :: Real = 35_000.0,
     sponge_timescale         :: Real = 3600.0,
     tidal_relaxation_timescale :: Real = 3600.0,
     u_inflow                 :: Real = -0.15,
@@ -509,6 +507,27 @@ function HydrodynamicOptions(;
     # does have the parsed TOML, is what supplies them -- so the value has exactly one path
     # from the file into the struct.
 
+    # `output_dir` is canonical; `output_path` is the legacy alias. Resolve them here so
+    # every construction path -- not only the TOML reader -- agrees on one location, and a
+    # disagreeing pair is an error rather than one silently outranking the other. With
+    # neither given, the historical default "outputs" applies.
+    _out_dir = strip(String(output_dir))
+    _out_path = strip(String(output_path))
+    if !isempty(_out_dir) && !isempty(_out_path) &&
+       normpath(_out_dir) != normpath(_out_path)
+        error(
+            "Both output_dir = \"$(_out_dir)\" and the legacy alias output_path = " *
+            "\"$(_out_path)\" were set and disagree. output_dir is canonical; pass one."
+        )
+    end
+    resolved_output = if !isempty(_out_dir)
+        _out_dir
+    elseif !isempty(_out_path)
+        _out_path
+    else
+        "outputs"
+    end
+
     return HydrodynamicOptions(
         (Float64(domain_lon[1]), Float64(domain_lon[2])),
         (Float64(domain_lat[1]), Float64(domain_lat[2])),
@@ -543,7 +562,6 @@ function HydrodynamicOptions(;
         Float64(spinup_hours),
         Float64(divergence_velocity_limit),
         Int(max_flow_snapshots),
-        allow_analytical_fallback,
         (max_current_speed isa Real && max_current_speed > 0) ? Float64(max_current_speed) : nothing,
         n_particles,
         Float64(track_duration),
@@ -561,7 +579,6 @@ function HydrodynamicOptions(;
         Float64(ascent_target_depth),
         use_gpu,
         fallback_to_cpu,
-        interactive_map,
         String(config_file),
         seed,
         String(hydro_model_file),
@@ -573,12 +590,12 @@ function HydrodynamicOptions(;
         Float64(checkpoint_schedule),
         Float64(output_schedule_seconds),
         Float64(progress_schedule_seconds),
-        Float64(max_save_depth),
+        abs(Float64(max_save_depth)),
         String(compression_codec),
         Int(compression_level),
         Int(compression_shuffle),
-        String(output_path),
-        String(output_dir),
+        String(resolved_output),
+        String(resolved_output),
         String(input_dir),
         String(checkpoint_dir),
         checkpoint_cleanup,
@@ -618,7 +635,6 @@ function HydrodynamicOptions(;
         anim_fps,
         String(anim_format),
         anim_depth isa Symbol ? anim_depth : Float64(anim_depth),
-        anim_overlay_particles,
         String(anim_output_path),
         boundary_method,
         Float64(sponge_layer_width),

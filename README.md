@@ -10,7 +10,7 @@
 - **Grid & Immersed Boundary (`--grid`)**: Builds either a spherical `LatitudeLongitudeGrid` or a projected planar `RectilinearGrid` (`lambert`, `utm`, `mercator`, `rotated`) on CPU or GPU (CUDA), fitting real seafloor topography via `GridFittedBottom`.
 - **Hydrodynamic Model (`--model`)**: Assembles a `HydrostaticFreeSurfaceModel` with the TEOS-10 equation of state, Coriolis acceleration, split-explicit free surface, vertical turbulence closure, horizontal scalar diffusivity, quadratic bottom drag, surface heat and momentum fluxes, tidal forcing, and open-boundary sponge relaxation.
 - **Numerical Simulation (`--sim`)**: Advances baroclinic and barotropic modes adaptively, writes periodic Oceananigans JLD2 restart checkpoints, logs Courant numbers, and streams 4D field snapshots (`u`, `v`, `w`, `T`, `S`) to a Tethys Zarr store.
-- **Visualization (`--viz`)**: Generates diagnostic summaries, animations, and standalone HTML maps from completed outputs.
+- **Visualization (`--viz`)**: Generates diagnostic figures and animations from completed outputs.
 
 ## Command-Line Interface and Programmatic Entry
 
@@ -24,7 +24,8 @@ julia --project=. TethysFlowRun.jl --grid --config=scotian_shelf
 
 Supported CLI flags in `TethysFlowRun.jl`:
 
-- `--data`, `--grid`, `--model`, `--sim`, `--all`: Execute a specific pipeline stage (and its prerequisites), or the full sequence including `--viz` (`--all`).
+- `--data`, `--grid`, `--model`, `--sim`: Execute a specific pipeline stage (and its prerequisites).
+- `--all`: Execute the full sequence, data through visualization.
 - `--segment <stage>` or `--segment=<stage>`: Select a single pipeline stage (`data`, `grid`, `model`, `sim`, `viz`, or `all`).
 - `--viz`: Generate diagnostic summaries and visualizations from completed outputs.
 - `--config <path>` or `--config=<path>`: Select a configuration name or TOML path.
@@ -48,7 +49,7 @@ opts = configuration_to_options(cfg)
 
 ## Lakehouse Storage Layout and Data Assimilation
 
-`TethysFlow` separates machine-level shared datasets from per-run outputs using a two-part lakehouse layout. `Tethys.lakehouse_dir()` resolves the shared workspace lakehouse root (`../lakehouse`), while `Tethys.store_root()` resolves the shared assimilated-product registry configured in `Tethys/default_storage.toml` (`[storage] store_root`, defaulting to `../lakehouse/Tethys`).
+`TethysFlow` separates machine-level shared datasets from per-run outputs using a two-part lakehouse layout. `Tethys.lakehouse_dir()` resolves the shared workspace lakehouse root (`../lakehouse`); the assimilated-product registry is `TethysClimateData.store_root()`, configured in `TethysClimateData/default_storage.toml` (`[storage] store_root`, defaulting to `../lakehouse/Tethys`). `TethysFlow.ocean_store_root()` returns this run's root under the lakehouse.
 
 ```text
 ../lakehouse/
@@ -80,7 +81,7 @@ Assimilation is idempotent: existing products in the lakehouse are reused unless
 
 ### Data Product Requirements and Credentials
 
-In `configs/scotian_shelf.toml`, `allow_analytical_fallback = false` requires local or fetched data products and raises an error if any are missing:
+`configs/scotian_shelf.toml` requires local or fetched data products and raises an error if any are missing; there is no analytical fallback for a named source:
 
 - **`bathy_source = "nwa_bathymetry"`**: Measured Northwest Atlantic shelf soundings (no silent fallback to `etopo2022`).
 - **`coastline_source = "natural_earth_10m"`**: Public-domain high-resolution land polygons (`50m` and `110m` are coarser alternatives).
@@ -115,7 +116,7 @@ On GPU runs (`use_gpu = true`), grid coordinate vectors and immersed `bottom_hei
 
 `TethysFlow` solves the hydrostatic primitive equations using the TEOS-10 equation of state (`SeawaterPolynomials.TEOS10EquationOfState`, $\rho_0 = 1025\ \text{kg m}^{-3}$), fifth-order `WENO()` advection for momentum and tracers, and a `SplitExplicitFreeSurface` barotropic-baroclinic solver. Coriolis acceleration uses `HydrostaticSphericalCoriolis` on spherical grids and a beta-plane or $f$-plane approximation at `coriolis_latitude` on projected planar grids.
 
-Vertical mixing is selected via `turbulence_closure` (`"nemotke"` prognostic TKE closure, `"smagorinsky"`, `"amd"`, or constant diffusivity). Under `"nemotke"` or constant diffusivity, horizontal dissipation uses `HorizontalScalarDiffusivity` with `horizontal_viscosity` ($\nu_h$) and `horizontal_diffusivity` ($\kappa_h$); `"smagorinsky"` and `"amd"` apply dynamic eddy closures. Bottom stress uses Patankar-implicit quadratic `BulkDrag` with coefficient `cd_drag` (default $2.5 \times 10^{-3}$). Surface wind stress is computed from 10 m winds using Large & Pond (1981) / Garratt (1977) drag. When `bulk_heat_flux = true`, bulk sensible, latent, shortwave, and longwave fluxes are combined with Haney sea-surface temperature relaxation (`sst_damping_coefficient`); otherwise a constant `surface_heat_flux` ($\text{W m}^{-2}$) is applied.
+Vertical mixing is selected via `turbulence_closure` (`"nemotke"` prognostic TKE closure, `"smagorinsky"`, `"amd"`, or constant diffusivity). Under `"nemotke"` or constant diffusivity, horizontal dissipation uses `HorizontalScalarDiffusivity` with `horizontal_viscosity` ($\nu_h$) and `horizontal_diffusivity` ($\kappa_h$); `"smagorinsky"` and `"amd"` apply dynamic eddy closures. Bottom stress uses quadratic `BulkDrag` with coefficient `cd_drag` (default $2.5 \times 10^{-3}$); it enters as an explicit boundary flux, and the adaptive step controller is what protects its stability. Surface wind stress is computed from 10 m winds using Large & Pond (1981) / Garratt (1977) drag. When `bulk_heat_flux = true`, bulk sensible, latent, shortwave, and longwave fluxes are combined with Haney sea-surface temperature relaxation (`sst_damping_coefficient`); otherwise a constant `surface_heat_flux` ($\text{W m}^{-2}$) is applied. Two further surface options are enabled in the production configuration: two-band Jerlov Type III penetrative shortwave radiation (`penetrative_shortwave`) and a 0-layer thermodynamic sea-ice parameterization (`enable_sea_ice`) with freezing-point clamping, brine rejection, ice albedo, and wind attenuation.
 
 ### Lateral Boundary Relaxation and Sponge Architecture
 
@@ -155,13 +156,13 @@ Downstream particle-tracking consumers such as `TethysDrift` must set `enable_ti
 
 With `adaptive_cfl = true`, $\Delta t \in [\Delta t_{\min}, \Delta t_{\max}]$ is governed by the minimum of the advective Courant limit (`target_cfl`), the barotropic gravity-wave Courant limit (`target_wave_cfl`), and the quadratic bottom-drag stability bound $0.5\, c_d |\mathbf{u}| \Delta t$:
 
-$$\text{CFL}_{\text{wave}} = \frac{c \, (\Delta t / N_{\text{sub}})}{\Delta x}, \quad c = \sqrt{g H}$$
+$$\text{CFL}_{\text{wave}} = c \, f_{\text{sub}} \, \Delta t \sqrt{\frac{1}{\Delta x^2} + \frac{1}{\Delta y^2}}, \quad c = \sqrt{g H}$$
 
 Output writing begins after `spinup_hours` of integration. Full model state checkpoints are serialized to `<output_dir>/checkpoints/` every `checkpoint_schedule_seconds` of simulated time; `auto_restart = true` resumes from the latest valid checkpoint when extending `sim_duration_hours`.
 
 ## Output Store Structure and Visualization
 
-`GeodataOutputCallback` streams snapshots to `<output_dir>/hydrodynamics.zarr` at cadence `output_schedule_seconds` down to `max_save_depth`. On projected planar grids with `reproject = true`, velocity vectors are rotated by the local grid convergence angle $\gamma$ to true East/North, all fields are bilinearly reprojected onto a regular geographic grid, and dry/sub-seabed cells are masked to `NaN` using the reprojected `bottom_height` (persisted in `.zattrs`).
+`TethysOutputCallback` streams snapshots to `<output_dir>/hydrodynamics.zarr` at cadence `output_schedule_seconds` down to `max_save_depth`. On projected planar grids with `reproject = true`, velocity vectors are rotated by the local grid convergence angle $\gamma$ to true East/North, all fields are bilinearly reprojected onto a regular geographic grid, and dry/sub-seabed cells are masked to `NaN` using the reprojected `bottom_height` (persisted in `.zattrs`).
 
 Two-dimensional depth-slice animations and regional temperature assessments can be generated via [`visualize.jl`](visualize.jl):
 
@@ -178,7 +179,7 @@ See [`TethysFlowApi.md`](TethysFlowApi.md) for exported functions, output schema
 
 | Configuration | Grid Type | Resolution / Size | Primary Data Sources | Purpose |
 |---|---|---|---|---|
-| [`configs/scotian_shelf.toml`](configs/scotian_shelf.toml) | Rotated Lambert Conformal Conic | $528 \times 320 \times 23$ ($400\,\text{m}$ floor) | NWA soundings, GLORYS12V1, Open-Meteo (ERA5), TPXO9 | Scotian Shelf production run |
+| [`configs/scotian_shelf.toml`](configs/scotian_shelf.toml) | Rotated Lambert Conformal Conic | $576 \times 448 \times 32$ ($500\,\text{m}$ floor) | NWA soundings, GLORYS12V1, Open-Meteo (ERA5), TPXO9 | Scotian Shelf production run |
 | [`configs/default.toml`](configs/default.toml) | Geographic | $32 \times 38 \times 8$ ($1500\,\text{m}$ floor) | ETOPO2022, WOA23, Open-Meteo | Keyless Cape Breton demonstration |
 
 Key TOML parameters:

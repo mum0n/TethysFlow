@@ -355,6 +355,7 @@ function read_tidal_elevation_harmonics(
     hRe = zeros(Float64, 0, 0, 0)
     hIm = zeros(Float64, 0, 0, 0)
     omega = Float64[]
+    n_nonfinite = 0
 
     for (a, c) in enumerate(want)
         path = tpxo_constituent_file(directory, c)
@@ -422,8 +423,14 @@ function read_tidal_elevation_harmonics(
             for b in eachindex(ju), cix in eachindex(iu)
                 vre = raw_re[iu[cix], ju[b]]
                 vim = raw_im[iu[cix], ju[b]]
-                hRe[a, b, cix] = ismissing(vre) ? 0.0 : Float64(vre) * scale
-                hIm[a, b, cix] = ismissing(vim) ? 0.0 : Float64(vim) * scale
+                re = ismissing(vre) ? 0.0 : Float64(vre)
+                im = ismissing(vim) ? 0.0 : Float64(vim)
+                # Land is stored as an exact zero, but some archives carry NaN for
+                # no-data cells. Both are handled as land (0.0), as documented, and
+                # the non-finite count is reported rather than silently absorbed.
+                (isfinite(re) && isfinite(im)) || (n_nonfinite += 1)
+                hRe[a, b, cix] = isfinite(re) ? re * scale : 0.0
+                hIm[a, b, cix] = isfinite(im) ? im * scale : 0.0
             end
 
             # TPXO carries omega in a `con`-length variable only in the combined atlas file;
@@ -434,6 +441,10 @@ function read_tidal_elevation_harmonics(
         end
     end
 
+    n_nonfinite > 0 && @warn(
+        "Tidal elevation harmonics contain $(n_nonfinite) non-finite (NaN/Inf) " *
+        "values; they are treated as land (0.0) so they cannot poison the boundary series."
+    )
     return TidalElevationHarmonics(want, lon, lat, hRe, hIm, omega)
 end
 
@@ -586,10 +597,16 @@ A box outside the file's coverage is also an error naming the file's actual rang
 openly mirrored archives of this dataset are frequently regional extracts rather than the
 global solution.
 
+`t_ref` is the UTC reference instant used to evaluate the equilibrium argument and the
+lunar-nodal correction ([`astronomical_tide_correction`](@ref)). When it is omitted the
+correction is skipped and a warning is emitted: the harmonic constants are then referenced
+to the astronomical epoch rather than to the simulated period, so the phase can be offset.
+
 # Example
 ```julia
 h = read_tidal_velocity_harmonics("work/snowcrab/inputs/tpxo9/u_tpxo9.v1.nc";
-    constituents = (:M2, :S2), lon_range = (-71.0, -53.0), lat_range = (40.0, 48.5))
+    constituents = (:M2, :S2), lon_range = (-71.0, -53.0), lat_range = (40.0, 48.5),
+    t_ref = DateTime(2020, 1, 1))
 u, v = tidal_velocity_at(h, 10, 20, 0.0)
 ```
 """
@@ -612,6 +629,12 @@ function read_tidal_velocity_harmonics(
 
     want = collect(constituents)
     isempty(want) && error("No tidal constituents requested.")
+    isnothing(t_ref) && @warn(
+        "read_tidal_velocity_harmonics: t_ref was not supplied; the equilibrium " *
+        "argument and lunar-nodal correction are skipped, so the tide is phased to " *
+        "the astronomical epoch rather than to the run period. Pass the run start " *
+        "datetime as t_ref."
+    )
 
     NCDatasets.NCDataset(filepath, "r") do ds
         # TPXO9 ships velocity as amplitude/phase pairs -- `ua`/`up` in cm/s and degrees GMT --
@@ -644,14 +667,33 @@ function read_tidal_velocity_harmonics(
             push!(idx, p)
         end
 
-        # lon_u/lat_u are 2D (ny, nx) meshes in this release. `[:]` flattens a 2D variable,
-        # so the axes are read with explicit 2D indexing.
-        lon2d = collect(Float64, ds["lon_u"][:, :])
-        lat2d = collect(Float64, ds["lat_u"][:, :])
-        nlat, nlon = size(lon2d)
-        lons = [lon2d[1, i] for i in 1:nlon]
-        lats = [lat2d[j, 1] for j in 1:nlat]
+        # lon_u/lat_u may be 1-D axes or 2-D (ny, nx) meshes depending on the
+        # release; both are accepted and reduced to the axis they represent.
+        function read_coord(name, want_lon::Bool)
+            haskey(ds, name) || error(
+                "Tidal file $(basename(filepath)) is missing coordinate variable '$(name)'.")
+            v = ds[name]
+            if ndims(v) == 1
+                return collect(Float64, v[:])
+            elseif ndims(v) == 2
+                mat = collect(Float64, v[:, :])
+                return want_lon ? [mat[1, i] for i in axes(mat, 2)] :
+                                  [mat[j, 1] for j in axes(mat, 1)]
+            end
+            error(
+                "Expected 1-D or 2-D coordinate variable '$(name)' in " *
+                "$(basename(filepath)), got $(ndims(v)) dimensions."
+            )
+        end
+        lons = read_coord("lon_u", true)
+        lats = read_coord("lat_u", false)
         wrapped = [mod(x + 180.0, 360.0) - 180.0 for x in lons]
+
+        # The v harmonics live on their own staggered grid; reading them with the u
+        # indices is wrong whenever the two differ in size.
+        lons_v = read_coord("lon_v", true)
+        lats_v = read_coord("lat_v", false)
+        wrapped_v = [mod(x + 180.0, 360.0) - 180.0 for x in lons_v]
 
         ii = isnothing(lon_range) ? collect(eachindex(wrapped)) :
              findall(x -> lon_range[1] <= x <= lon_range[2], wrapped)
@@ -671,14 +713,23 @@ function read_tidal_velocity_harmonics(
         ii = sort(ii; by = k -> wrapped[k])
         jj = sort(jj; by = k -> lats[k])
 
+        # Map each selected u coordinate to its nearest v coordinate so the u and v
+        # harmonic arrays share the returned (constituent, lat, lon) axes.
+        same_v_grid = length(wrapped_v) == length(wrapped) &&
+                      length(lats_v) == length(lats) &&
+                      all(isapprox.(wrapped, wrapped_v; atol = 1e-6)) &&
+                      all(isapprox.(lats, lats_v; atol = 1e-6))
+        iv = same_v_grid ? ii : [argmin(abs.(wrapped_v .- wrapped[k])) for k in ii]
+        jv = same_v_grid ? jj : [argmin(abs.(lats_v .- lats[k])) for k in jj]
+
         # Amplitude is stored in cm/s; phase in degrees GMT.
         amp_scale = occursin("cm", lowercase(string(get(ds["ua"].attrib, "units", "cm/s")))) ? 1e-2 : 1.0
 
         # The harmonic fields are (ny, nx, nc), so the requested box is taken with one slice
         # read rather than element by element -- the full file is 2.3e6 points per constituent
         # and per-element reads would take minutes.
-        function gather(name)
-            raw_sl = ds[name][jj, ii, idx]
+        function gather(name, jidx, iidx)
+            raw_sl = ds[name][jidx, iidx, idx]
             sl = permutedims(raw_sl, (3, 1, 2))   # -> (con, lat, lon)
             return Float64.(replace(sl, missing => 0.0))
         end
@@ -695,10 +746,10 @@ function read_tidal_velocity_harmonics(
             return out
         end
 
-        ua = nan_where_land(gather("ua") .* amp_scale)
-        va = nan_where_land(gather("va") .* amp_scale)
-        up = gather("up") .* (pi / 180)     # degrees GMT -> radians
-        vp = gather("vp") .* (pi / 180)
+        ua = nan_where_land(gather("ua", jj, ii) .* amp_scale)
+        va = nan_where_land(gather("va", jv, iv) .* amp_scale)
+        up = gather("up", jj, ii) .* (pi / 180)     # degrees GMT -> radians
+        vp = gather("vp", jv, iv) .* (pi / 180)
 
         # Unphysical spikes (> 5.0 m/s) in global TPXO9 shallow cells are masked to NaN
         # with a warning rather than silently clamped, so nearest_water skips them.
@@ -787,8 +838,8 @@ otherwise prescribe a dead-flat zero tide there.
 h = read_tidal_velocity_harmonics(path; constituents = (:M2, :S2),
                                   lon_range = (-71, -53), lat_range = (40, 48.5))
 edges = boundary_tidal_forcing(h; edges = (:east, :south, :west))
-u_at(t) = sum(edges[:east].uamp[k] * cos(edges[:east].omega[k] * t -
-                                         edges[:east].uphase[k])
+u_at(t) = sum(edges[:east].uamp[k, 1] * cos(edges[:east].omega[k] * t -
+                                          edges[:east].uphase[k, 1])
               for k in eachindex(edges[:east].omega))
 ```
 """
@@ -1151,7 +1202,8 @@ end
 
 Build `(x, y, z, t)` tidal forcing functions from a [`TidalCoefficientGrid`](@ref).
 
-Each reconstructs the momentum tendency `-w_k [Re_k sin(w_k t) + Im_k cos(w_k t)]` with bilinear interpolation of the
+Each reconstructs the momentum tendency `w_k [-Re_k sin(w_k t) + Im_k cos(w_k t)]` -- the
+time derivative of `Re_k cos(w_k t) + Im_k sin(w_k t)` -- with bilinear interpolation of the
 complex components. There is no search, no allocation, and no host-array access on the
 evaluation path, which is what lets it compile inside a GPU kernel.
 
@@ -1410,7 +1462,7 @@ function tidal_velocity_vector(
         phi = Float64(get(phases, c, 0.0))
 
         u_tot += u_a * cos(omega * t + phi)
-        v_tot += v_a * sin(omega * t + phi)
+        v_tot += v_a * cos(omega * t + phi)
     end
     return (Float64(u_tot), Float64(v_tot))
 end

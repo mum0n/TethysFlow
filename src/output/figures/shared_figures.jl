@@ -15,18 +15,26 @@ import CairoMakie: record
 
 Mask matrix values below bathymetry (land cells) to NaN for transparent rendering.
 
+A cell is masked when the seabed is at or above the rendered level or when the
+seabed is unknown: a non-finite bathymetry carries no information about the water
+column there, and drawing it unmasked would show water the run never had. The
+same policy is used by the Zarr readers in `interactive_html.jl`.
+
 # Inputs
 - `mat`: Matrix to mask in-place
-- `bathy`: Bathymetry matrix (same dimensions as mat)
+- `bathy`: Bathymetry matrix (same dimensions as mat), metres, negative in the ocean
 - `k`: Vertical level index (unused but kept for API consistency)
+- `z_val`: Depth of the rendered level in metres; positive (below the surface) and
+  negative (signed z) forms are both accepted and normalized to signed z
 
 # Outputs
 - `mat`: Modified matrix with land cells set to NaN
 """
 function mask_bathy!(mat::AbstractMatrix, bathy::AbstractMatrix, k::Int; z_val::Real = 0.0)
     nx, ny = size(mat)
+    z_signed = z_val > 0 ? -Float64(z_val) : Float64(z_val)
     for i in 1:nx, j in 1:ny
-        if !isnan(bathy[i, j]) && bathy[i, j] >= z_val
+        if !isfinite(bathy[i, j]) || bathy[i, j] >= z_signed
             mat[i, j] = NaN
         end
     end

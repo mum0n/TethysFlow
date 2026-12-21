@@ -2049,11 +2049,11 @@ function resolve_hydrodynamic_frame_data(
     elseif variable in (:temperature, :T, :temp, :theta)
         return (extract_2d(hydro_frame.temperature), :thermal, "Temperature (°C)")
     elseif variable in (:advection, :speed, :current, :velocity, :u_h)
-        return (extract_2d(hydro_frame.speed, 100.0), :viridis, "Current Speed |u_h| (cm s⁻¹)")
+        return (extract_2d(hydro_frame.speed), :viridis, "Current Speed |u_h| (m s⁻¹)")
     elseif variable in (:u, :u_velocity)
-        return (extract_2d(hydro_frame.u, 100.0), :balance, "Zonal Velocity u (cm s⁻¹)")
+        return (extract_2d(hydro_frame.u), :balance, "Zonal Velocity u (m s⁻¹)")
     elseif variable in (:v, :v_velocity)
-        return (extract_2d(hydro_frame.v, 100.0), :balance, "Meridional Velocity v (cm s⁻¹)")
+        return (extract_2d(hydro_frame.v), :balance, "Meridional Velocity v (m s⁻¹)")
     elseif variable in (:salinity_stratification, :dS_dz)
         return (extract_2d(hydro_frame.salinity_stratification), :viridis, "Salinity Gradient ∂S/∂z (PSU m⁻¹)")
     elseif variable in (:diffusion, :diffusivity, :kappa, :eddy_diffusion)
@@ -2085,7 +2085,7 @@ function resolve_hydrodynamic_frame_data(
         end
         return (elev_mat, :delta, "Sea Surface Elevation η (cm)")
     elseif variable in (:w, :vertical_velocity)
-        return (extract_2d(hydro_frame.w, 1000.0), :curl, "Vertical Velocity w (mm s⁻¹)")
+        return (extract_2d(hydro_frame.w), :curl, "Vertical Velocity w (m s⁻¹)")
     else
         error("Unsupported frame variable: $(variable)")
     end

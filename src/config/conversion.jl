@@ -18,6 +18,40 @@ directory writes to the same place.
 """
 const _PROJECT_ROOT = normpath(joinpath(@__DIR__, "..", ".."))
 
+# Accepted spellings for the configuration enums. Each list is exactly what the code
+# downstream handles: a value outside it has no defined behaviour and would otherwise
+# select a fallback branch silently.
+const _VALID_VERTICAL_STRETCHING = (
+    :oceananigans, :uniform, :tanh, :stretched, :two_segment, :csv
+)
+const _VALID_ATMOSPHERIC_SOURCES = (:era5, :era5_climatology, :mhw, :synthetic)
+const _VALID_HYDROGRAPHY_SOURCES = (
+    :synthetic, :woa23, :glorys12v1, :glorys_climatology, :copernicus, :cmesms
+)
+const _VALID_TIDAL_PLACEMENTS = (:boundary, :interior, :both)
+const _VALID_TURBULENCE_CLOSURES = (
+    :smagorinsky, :smagorinsky_lilly, :amd, :anisotropic_minimum_dissipation,
+    :nemotke, :catke, :tke, :constant
+)
+
+"""
+    _validated_choice(section, key, value::Symbol, valid) -> Symbol
+
+Return `value` when it is one of `valid`, and otherwise raise an error naming the
+section, the key, the value that was written, and every accepted value.
+"""
+function _validated_choice(
+    section::AbstractString,
+    key::AbstractString,
+    value::Symbol,
+    valid::Tuple{Vararg{Symbol}}
+)::Symbol
+    value in valid && return value
+    error(
+        "[$(section)] $(key) = \"$(value)\" is not a recognized choice. Valid values: " *
+        join(("\"$(v)\"" for v in valid), ", ") * "."
+    )
+end
 
 """
     configuration_to_options(config_dict::AbstractDict; config_name = "", overrides...) -> HydrodynamicOptions
@@ -111,7 +145,7 @@ function configuration_to_options(config_dict::AbstractDict;
     # Floor on the adaptive time step, forwarded to the simulation as `min_Δt`. The surface cell
     # sets the admissible step (Δt ≈ target_cfl × Δz_min / w), so a floor above that value stops
     # the wizard stabilising the surface layer.
-    min_dt_seconds = Float64(get_val("hydrodynamics", "min_dt_seconds", 2.0))
+    min_dt_seconds = Float64(get_val("hydrodynamics", "min_dt_seconds", 5.0))
     adapt_cfl = Bool(get_val("hydrodynamics", "adaptive_cfl", true))
     tgt_cfl   = Float64(get_val("hydrodynamics", "target_cfl", 0.2))
     heat_flux = Float64(get_val("hydrodynamics", "surface_heat_flux", 50.0))
@@ -143,7 +177,11 @@ function configuration_to_options(config_dict::AbstractDict;
     else
         Bool(get_val("hydrodynamics", "enable_sea_ice", false))
     end
-    tidal_placement = Symbol(lowercase(strip(String(get_val("tides", "tidal_placement", "boundary")))))
+    tidal_placement = _validated_choice(
+        "tides", "tidal_placement",
+        Symbol(lowercase(strip(String(get_val("tides", "tidal_placement", "boundary"))))),
+        _VALID_TIDAL_PLACEMENTS
+    )
     sst_damping = if haskey(config_dict, "atmosphere") &&
                      haskey(config_dict["atmosphere"], "sst_damping_coefficient")
         Float64(get_val("atmosphere", "sst_damping_coefficient", 0.0))
@@ -164,11 +202,13 @@ function configuration_to_options(config_dict::AbstractDict;
     # materialising all of them for u, v, w and T is hundreds of gigabytes; the snapshots are
     # evenly subsampled down to this count. `0` means "no cap" (load every snapshot).
     max_flow_snapshots = Int(get_val("hydrodynamics", "max_flow_snapshots", 400))
-    allow_analytical_fallback = Bool(get_val("hydrodynamics", "allow_analytical_fallback", false))
-    # Cap on the background current a larva is advected by. A diverged hydrodynamics cell can
-    # otherwise teleport a particle across the domain in a single step; 3 m/s is well above any
-    # real Scotian Shelf current. Use a negative value to disable the clamp.
+    # Soft horizontal-speed warning limit passed to the stability watchdog. It is a
+    # warning threshold, not a clamp: the watchdog reports a peak above it, while the
+    # hard ceiling is `divergence_velocity_limit`. A non-positive value means "no
+    # explicit limit", which keeps the watchdog's own 5 m/s default.
     _mcs = Float64(get_val("hydrodynamics", "max_current_speed", 3.0))
+    isnan(_mcs) && error(
+        "[hydrodynamics] max_current_speed must be a speed in m/s; got NaN.")
     max_current_speed = _mcs > 0 ? _mcs : nothing
 
     n_parts   = Int(get_val("biology", "n_particles", 100))
@@ -203,7 +243,6 @@ function configuration_to_options(config_dict::AbstractDict;
 
      use_gpu      = Bool(get_val("runtype", "use_gpu", get_val("hardware", "use_gpu", false)))
      fallback_cpu = Bool(get_val("runtype", "fallback_to_cpu", get_val("hardware", "fallback_to_cpu", false)))
-    interactive  = Bool(get_val("visualization", "interactive_map", true))
     anim_hydro   = Bool(get_val("visualization", "animate_hydro", false))
     anim_var     = Symbol(lowercase(String(get_val("visualization", "anim_variable", "dashboard"))))
     anim_fps     = Int(get_val("visualization", "anim_fps", 10))
@@ -217,13 +256,23 @@ function configuration_to_options(config_dict::AbstractDict;
     else
         Float64(raw_anim_depth)
     end
-    anim_overlay = Bool(get_val("visualization", "anim_overlay_particles", false))
      anim_out_path = String(get_val("visualization", "anim_output_path", ""))
 
-     # The run's output directory: `output_path` is the name the configuration uses,
-     # `output_dir` is accepted as an alias.
-     _storage_output = String(get_val("storage", "output_path",
-                              get_val("storage", "output_dir", "")))
+     # Where this run writes. `output_dir` is the canonical key; `output_path` is a legacy
+     # alias accepted only when `output_dir` is absent. Reading `output_path` first meant a
+     # stale file-style `output_path` silently outranked the `output_dir` beside it.
+     _storage_output_dir = strip(String(get_val("storage", "output_dir", "")))
+     _storage_output_path = strip(String(get_val("storage", "output_path", "")))
+     if !isempty(_storage_output_dir) && !isempty(_storage_output_path) &&
+        normpath(_storage_output_dir) != normpath(_storage_output_path)
+         error(
+             "[storage] sets output_dir = \"$(_storage_output_dir)\" and the legacy alias " *
+             "output_path = \"$(_storage_output_path)\", which disagree. output_dir is " *
+             "canonical: keep it, and delete output_path (or set both to the same path)."
+         )
+     end
+     _storage_output = isempty(_storage_output_dir) ? _storage_output_path :
+                       _storage_output_dir
      # Where a run writes when the configuration names no directory of its own: the
      # lakehouse, under this configuration's own name. NOT a package-relative
      # `outputs/default`, which put the run in the package root -- outside the lakehouse,
@@ -232,9 +281,8 @@ function configuration_to_options(config_dict::AbstractDict;
      # configuration apply here as they do everywhere else.
      _config_stem = isempty(strip(config_name)) ? "default" : strip(String(config_name))
      _lakehouse_output = Tethys.lakehouse_dir("TethysFlow", _config_stem)
-     output_path = isempty(_storage_output) ? _lakehouse_output : _storage_output
      
-     # `storage.output_path` is this run's output directory under the lakehouse, containing the
+     # `storage.output_dir` is this run's output directory under the lakehouse, containing the
      # Zarr store, per-run `inputs/` cache, provenance, and resolved config. Each configuration
      # maintains its own `inputs/` directory so runs with different domains do not reuse
      # incompatible bathymetry or forcing caches.
@@ -244,7 +292,7 @@ function configuration_to_options(config_dict::AbstractDict;
      # the lakehouse either inside the project (`lakehouse/...`) or beside it
      # (`../lakehouse/...`), so a config written for one layout still resolves in the other.
      output_dir = isempty(_storage_output) ? _lakehouse_output :
-                  Tethys.project_lakehouse_path(output_path, _PROJECT_ROOT)
+                  Tethys.project_lakehouse_path(_storage_output, _PROJECT_ROOT)
      input_dir  = joinpath(output_dir, "inputs")
      seed       = Int(get_val("runtype", "seed", get_val("paths", "seed", 42)))
 
@@ -269,7 +317,17 @@ function configuration_to_options(config_dict::AbstractDict;
     # magnitude over a run, so a fixed iteration count would report every couple of
     # minutes at first and every few hours once the step has grown.
     prog_sched = Float64(get_val("storage", "progress_schedule_seconds", 1800.0))
-    max_save_d = Float64(get_val("storage", "max_save_depth", Inf))
+    # Stored as a positive depth in metres. The writer compares it with abs(z), so a
+    # negative value describes the same band as its magnitude and the sign is normalised
+    # here. Zero is not a depth: it would keep no level at all, so it is rejected rather
+    # than silently disabling the cap (Inf is the documented "keep everything").
+    max_save_raw = Float64(get_val("storage", "max_save_depth", Inf))
+    isnan(max_save_raw) && error(
+        "[storage] max_save_depth must be a depth in metres or Inf; got NaN.")
+    max_save_d = abs(max_save_raw)
+    max_save_d == 0.0 && error(
+        "[storage] max_save_depth must be a positive depth in metres; got $(max_save_raw). " *
+        "Use Inf (or omit the key) to keep every level.")
     comp_codec = String(get_val("storage", "compression_codec",
                                 get_val("storage", "compressor", "zstd")))
     comp_level = Int(get_val("storage", "compression_level",
@@ -288,7 +346,11 @@ function configuration_to_options(config_dict::AbstractDict;
     # `nz_above = 0` means "derive it as 60% of nz".
     nz_above_cfg = Int(get_val("grid", "nz_above", 0))
     vertical_break_depth = abs(Float64(get_val("grid", "vertical_break_depth", 400.0)))
-    v_mode = Symbol(lowercase(v_mode_str))
+    v_mode = _validated_choice(
+        "grid", "vertical_stretching_mode",
+        Symbol(lowercase(strip(v_mode_str))),
+        _VALID_VERTICAL_STRETCHING
+    )
     v_file = strip(String(get_val("grid", "vertical_grid_file", "")))
 
     # `vertical_grid_file` is the operator's own file: a relative path is resolved against the
@@ -362,7 +424,11 @@ function configuration_to_options(config_dict::AbstractDict;
     elseif atmo_src_clean in ("synthetic", "none", "off", "false")
         :synthetic
     else
-        Symbol(atmo_src_clean)
+        error(
+            "[atmosphere] source = \"$(atmo_src_str)\" is not a recognized choice. " *
+            "Accepted spellings: \"open_meteo\", \"era5\", \"cds\", \"copernicus\", " *
+            "\"era5_climatology\", \"mhw\", \"synthetic\" (also \"none\"/\"off\")."
+        )
     end
     obc_src_val = get_val("boundaries", "ocean_boundary_source", nothing)
     if isnothing(obc_src_val)
@@ -374,7 +440,11 @@ function configuration_to_options(config_dict::AbstractDict;
     # Initial 3-D hydrography (T, S). Read from `[data]`, independent of the
     # bathymetry/wind `bathy_source` and the lateral `ocean_boundary_source`, because the
     # initial water column is a separate choice from the forcing and the boundaries.
-    hydro_src = Symbol(lowercase(String(get_val("data", "hydrography_source", "synthetic"))))
+    hydro_src = _validated_choice(
+        "data", "hydrography_source",
+        Symbol(lowercase(strip(String(get_val("data", "hydrography_source", "synthetic"))))),
+        _VALID_HYDROGRAPHY_SOURCES
+    )
     hydro_month = Int(get_val("data", "hydrography_month", 0))
 
     # Lateral boundary relaxation (Price & Aumont 2011) parameters
@@ -383,24 +453,31 @@ function configuration_to_options(config_dict::AbstractDict;
     # toward the prescribed ocean lives in the margin beyond the study area, so the two
     # are one quantity -- and the configs had it twice in two units: the Scotian Shelf
     # said 50 km in one place and 0.45° (about 50 km) in the other, while the default
-    # config's two disagreed, 20 km against 0.25°, which is about 28 km. One number
-    # now: the margin, in kilometres, and the band in degrees is derived from it.
+    # config's two disagreed, 20 km against 0.25°, which is about 28 km.
+    #
+    # The stored width is in METRES, on every grid. `sponge_layer_width` was documented
+    # in degrees, was metres on a planar grid and degrees on a geographic one, and the
+    # model then guessed the unit from the magnitude. A width is a length, so it is kept
+    # as one: `[domain] buffer_km` is converted exactly (km * 1000), and an explicit
+    # `[boundaries] sponge_layer_width` is read as metres.
     _sponge_explicit = haskey(config_dict, "boundaries") &&
                        haskey(config_dict["boundaries"], "sponge_layer_width")
     _margin_stated = haskey(config_dict, "domain") && haskey(config_dict["domain"], "buffer_km")
     sponge_width_val = if _sponge_explicit
-        Float64(config_dict["boundaries"]["sponge_layer_width"])
+        w = Float64(config_dict["boundaries"]["sponge_layer_width"])
+        w > 0.0 || error(
+            "[boundaries] sponge_layer_width must be a positive width in metres; got $(w).")
+        # No current configuration sets this key; a value below 10 m is smaller than a
+        # grid cell and is almost certainly degrees written under the old convention.
+        w >= 10.0 || error(
+            "[boundaries] sponge_layer_width is in METRES; got $(w), which is narrower " *
+            "than any model grid cell. A band written in degrees (for example 0.35) must " *
+            "be converted: 0.35° is about 35000 m.")
+        w
     elseif _margin_stated
-        if lowercase(proj_val) != "geographic"
-            buffer_km * 1000.0
-        else
-            # The band is measured north-south as well as east-west, and the latitude
-            # conversion is the one that matches a margin stated in kilometres.
-            _dlon, _dlat = buffer_distance_to_degrees(buffer_km, 0.5 * (lat_min + lat_max))
-            _dlat
-        end
+        buffer_km * 1000.0
     else
-        lowercase(proj_val) != "geographic" ? 35_000.0 : 0.35
+        35_000.0
     end
     sponge_tau_val   = Float64(get_val("boundaries", "sponge_timescale_seconds",
                                get_val("boundaries", "sponge_timescale", 3600.0)))
@@ -419,6 +496,12 @@ function configuration_to_options(config_dict::AbstractDict;
 
     # Maximum allowable time step ceiling
     max_dt_val = Float64(get_val("hydrodynamics", "max_dt_seconds", 300.0))
+    turb_closure = _validated_choice(
+        "hydrodynamics", "turbulence_closure",
+        Symbol(lowercase(strip(String(
+            get_val("hydrodynamics", "turbulence_closure", "smagorinsky"))))),
+        _VALID_TURBULENCE_CLOSURES
+    )
 
     # Voronoi tessellation parameters
     enable_voronoi = Bool(get_val("tessellation", "enable_voronoi", false))
@@ -478,9 +561,7 @@ function configuration_to_options(config_dict::AbstractDict;
         spinup_hours = spinup_hours_val,
         divergence_velocity_limit = div_vel_lim,
         max_flow_snapshots = max_flow_snapshots,
-    allow_analytical_fallback = allow_analytical_fallback,
-    max_current_speed = (max_current_speed isa Real && max_current_speed > 0) ?
-                        Float64(max_current_speed) : nothing,
+        max_current_speed = max_current_speed,
         n_particles = n_parts,
         track_duration = track_days * 86400.0,
         track_dt = track_dt,
@@ -497,9 +578,8 @@ function configuration_to_options(config_dict::AbstractDict;
         ascent_target_depth = asc_target,
         use_gpu = use_gpu,
         fallback_to_cpu = fallback_cpu,
-         interactive_map = interactive,
-            output_path = output_path,
-            output_dir = output_dir,
+        output_path = output_dir,
+        output_dir = output_dir,
         input_dir = input_dir,
         seed = seed,
         hydro_model_file = hydro_file,
@@ -553,7 +633,6 @@ function configuration_to_options(config_dict::AbstractDict;
         anim_fps = anim_fps,
         anim_format = anim_fmt,
         anim_depth = anim_depth,
-        anim_overlay_particles = anim_overlay,
         anim_output_path = anim_out_path,
         boundary_method = boundary_method,
         sponge_layer_width = sponge_width_val,
@@ -594,8 +673,7 @@ function configuration_to_options(config_dict::AbstractDict;
         obs_qc_vmax = Float64(get_val("observations", "qc_vmax", 40.0)),
         obs_B = Float64(get_val("observations", "B", 1.0)),
         obs_R = Float64(get_val("observations", "R", 1.0)),
-        turbulence_closure = Symbol(lowercase(strip(String(
-            get_val("hydrodynamics", "turbulence_closure", "smagorinsky"))))),
+        turbulence_closure = turb_closure,
         overrides...
     )
 end
@@ -604,6 +682,10 @@ end
     options_to_configuration(opts::HydrodynamicOptions) -> Dict{String, Any}
 
 Extract a complete configuration dictionary from a `HydrodynamicOptions` instance.
+
+The `[storage]` entry is written under the canonical `output_dir` key. The legacy
+`output_path` alias is accepted on input but not written back, so a round-tripped
+configuration names one output location rather than two that could disagree.
 """
 function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
     cfg = Dict{String, Any}(
@@ -698,7 +780,6 @@ function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
             "horizontal_viscosity" => opts.horizontal_viscosity,
             "horizontal_diffusivity" => opts.horizontal_diffusivity,
             "max_flow_snapshots" => something(opts.max_flow_snapshots, 0),
-            "allow_analytical_fallback" => opts.allow_analytical_fallback,
             "max_current_speed" => something(opts.max_current_speed, 0.0),
             "hydro_model_file" => opts.hydro_model_file,
             "hydro_only" => opts.hydro_only,
@@ -739,13 +820,11 @@ function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
             "overwrite" => opts.overwrite
         ),
         "visualization" => Dict{String, Any}(
-            "interactive_map" => opts.interactive_map,
             "animate_hydro" => opts.animate_hydro,
             "anim_variable" => string(opts.anim_variable),
             "anim_fps" => opts.anim_fps,
             "anim_format" => opts.anim_format,
             "anim_depth" => opts.anim_depth isa Symbol ? string(opts.anim_depth) : opts.anim_depth,
-            "anim_overlay_particles" => opts.anim_overlay_particles,
             "anim_output_path" => opts.anim_output_path
         ),
         "runtype" => Dict{String, Any}(

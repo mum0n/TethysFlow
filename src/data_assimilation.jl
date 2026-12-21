@@ -124,14 +124,20 @@ function nudging_tendency(
 end
 
 """
-    optimal_interpolation(background, obs_i, obs_j, obs_val; B = 1.0, R = 1.0)
+    optimal_interpolation(background, obs_i, obs_j, obs_val; B = 1.0, R = 1.0,
+                          correlation_scale = 0.0)
         -> Matrix{Float64}
 
 Simple per-cell optimal interpolation / 3D-Var-style update:
 ```math
 \\psi_a = \\psi_b + K (\\psi_o - \\psi_b), \\quad K = \\frac{B}{B + R}
 ```
-Multiple observations landing in the same cell are averaged.
+Multiple observations landing in the same cell are averaged. `B` must be positive and
+`R` non-negative. With `correlation_scale > 0` each increment is spread with a Gaussian
+of that e-folding width, measured in **grid cells** (not metres or degrees), truncated
+at three scales. The kernel sum is capped at one when normalizing, so a lone
+observation keeps its full Gaussian decay and overlapping observations are not
+amplified beyond the single-observation gain.
 """
 function optimal_interpolation(
     background::AbstractMatrix{<:Real},
@@ -142,8 +148,11 @@ function optimal_interpolation(
     R::Real = 1.0,
     correlation_scale::Real = 0.0
 )
-    (B >= 0 && R >= 0 && (B + R) > 0) || throw(
-        ArgumentError("Error variances B ($B) and R ($R) must be non-negative with B + R > 0.")
+    (B > 0 && R >= 0) || throw(
+        ArgumentError(
+            "Require B > 0 and R >= 0, got B=$B and R=$R; a zero background " *
+            "error gives a silent no-op."
+        )
     )
     correlation_scale >= 0 || throw(
         ArgumentError("correlation_scale ($correlation_scale) must be non-negative.")
@@ -193,6 +202,9 @@ function optimal_interpolation(
                 w_sum += w
                 d_sum += w * innov
             end
+            # The kernel sum is a confidence weight capped at one: it preserves the
+            # single-observation decay exp(-d^2/2L^2) instead of normalizing it away,
+            # and never amplifies overlapping observations beyond that gain.
             w_sum > 0.0 && (A[i, j] += K * (d_sum / max(1.0, w_sum)))
         end
     end
@@ -202,15 +214,18 @@ end
 """
     load_observation_csv(path::AbstractString) -> NamedTuple
 
-Load a CSV with columns `lon,lat,time,depth,value`. Returns empty vectors when
-`path` is empty or missing, so simulations still run without observations.
+Load a CSV with columns `lon,lat,time,depth,value`. Times are seconds relative to
+`t0` when supplied, otherwise to the first parsed timestamp; `time_origin_unix`
+in the result records that origin as seconds since the Unix epoch. Returns empty
+vectors when `path` is empty or missing, so simulations still run without
+observations.
 """
 function load_observation_csv(
     path::AbstractString;
     t0::Union{Nothing, Dates.DateTime} = nothing
 )
     empty = (lon = Float64[], lat = Float64[], time = Float64[],
-             depth = Float64[], value = Float64[])
+             depth = Float64[], value = Float64[], time_origin_unix = 0.0)
     isempty(strip(path)) && return empty
     isfile(path) || error("Observation CSV file does not exist: $(path)")
     lines = readlines(path)
@@ -248,7 +263,10 @@ function load_observation_csv(
         push!(depths, parse(Float64, strip(cols[idx["depth"]])))
         push!(vals, parse(Float64, strip(cols[idx["value"]])))
     end
-    return (lon = lons, lat = lats, time = times, depth = depths, value = vals)
+    return (
+        lon = lons, lat = lats, time = times, depth = depths, value = vals,
+        time_origin_unix = isnothing(t0_ref) ? 0.0 : Dates.datetime2unix(t0_ref)
+    )
 end
 
 """
@@ -335,13 +353,17 @@ Adapt.adapt_structure(to, n::ObservationNudging) = ObservationNudging(
         end
     end
     found || return zero(T)
-    weight = n.r_max2 < typemax(FT) ? exp(-best_d2 / n.r_max2) : one(FT)
+    # `max_distance` is the hard support radius, with the Gaussian's e-folding
+    # scale at one third of it, so the weight at the cutoff is e^-4.5 rather than
+    # a discontinuous jump from e^-1 to zero.
+    weight = n.r_max2 < typemax(FT) ? exp(-FT(4.5) * best_d2 / n.r_max2) : one(FT)
     return (best_val - T) * n.inv_tau * weight
 end
 
 """
     build_observation_nudging(obs; tau = 3600.0, vmin = -5.0, vmax = 40.0,
-                              projection = nothing, max_distance = Inf,
+                              projection = nothing, grid = nothing,
+                              max_distance = Inf,
                               max_depth_offset = Inf, max_time_offset = Inf,
                               FT = Float64)
         -> Union{ContinuousForcing, Nothing}
@@ -350,7 +372,13 @@ Build a temperature nudging forcing from an observation NamedTuple. Returns
 `nothing` when no observations pass quality control. Positive-downward `obs.depth`
 values are automatically converted to Oceananigans negative `z` coordinates.
 `max_distance` is always interpreted in meters (geographic coordinate differences
-are converted via spherical-Earth meter scaling).
+are converted via spherical-Earth meter scaling); it is the hard support radius,
+and the Gaussian weight is `exp(-4.5 d^2 / max_distance^2)` (e-folding at
+`max_distance / 3`, weight `e^-4.5` at the cutoff).
+
+When `grid` is supplied, coordinates are interpreted from its type: degrees on a
+`LatitudeLongitudeGrid`, metres on a planar grid. Without `grid`, a planar
+`projection` means metres and no projection means degrees.
 """
 function build_observation_nudging(
     obs;
@@ -358,6 +386,7 @@ function build_observation_nudging(
     vmin::Real = -5.0,
     vmax::Real = 40.0,
     projection = nothing,
+    grid = nothing,
     max_distance::Real = Inf,
     max_depth_offset::Real = Inf,
     max_time_offset::Real = Inf,
@@ -392,16 +421,30 @@ function build_observation_nudging(
     vals = FT.(obs.value[mask])
     isempty(lons) && return nothing
 
-    planar = projection !== nothing && is_planar(projection)
+    planar = if grid === nothing
+        projection !== nothing && is_planar(projection)
+    else
+        base_g = grid isa ImmersedBoundaryGrid ? grid.underlying_grid : grid
+        !(base_g isa LatitudeLongitudeGrid)
+    end
     xs = Vector{FT}(undef, length(lons))
     ys = Vector{FT}(undef, length(lats))
-    if planar
+    if planar && projection !== nothing && is_planar(projection)
         for i in eachindex(lons)
             px, py = project_forward(projection, lons[i], lats[i])
             xs[i] = FT(px)
             ys[i] = FT(py)
         end
     else
+        if !planar
+            # A degree cosine is only meaningful for latitudes; metre coordinates
+            # reaching this branch would give a negative scale.
+            all(l -> -90.0 <= l <= 90.0, lats) || throw(ArgumentError(
+                "Observation latitudes $(extrema(lats)) lie outside [-90, 90]; the " *
+                "coordinates look planar. Pass a planar `projection` or `grid` so they " *
+                "are interpreted in metres."
+            ))
+        end
         xs .= FT.(lons)
         ys .= FT.(lats)
     end
@@ -450,21 +493,40 @@ function _parquet_files_for_window(
     return selected
 end
 
+# splitmix64 finalizer: a fixed, version-independent 64-bit mixer.
+@inline function _mix_u64(x::UInt64)
+    x += 0x9e3779b97f4a7c15
+    x = (x ⊻ (x >> 30)) * 0xbf58476d1ce4e5b9
+    x = (x ⊻ (x >> 27)) * 0x94d049bb133111eb
+    return x ⊻ (x >> 31)
+end
+
+"""
+    _cast_holdout_decision(lon, lat, t_abs, holdout_fraction, seed) -> Bool
+
+Deterministically assign an observation to the holdout subset. `t_abs` is seconds
+since the Unix epoch, so the day bin is independent of the time origin used by the
+observation file, and the cast key is mixed with a fixed 64-bit hash rather than
+`hash`, whose output is only stable within one Julia version.
+"""
 function _cast_holdout_decision(
     lon::Float64,
     lat::Float64,
-    t_rel::Float64,
+    t_abs::Float64,
     holdout_fraction::Float64,
     seed::Int
 )::Bool
     holdout_fraction <= 0.0 && return false
     holdout_fraction >= 1.0 && return true
-    # Deterministic cast/station-day hash so co-located profiles stay together in train or test
-    day_bin = floor(Int64, t_rel / 86400.0)
+    # Deterministic cast/station-day key so co-located profiles stay together in train or test
+    day_bin = floor(Int64, t_abs / 86400.0)
     lo_bin = round(Int64, lon * 100.0)
     la_bin = round(Int64, lat * 100.0)
-    h = hash((lo_bin, la_bin, day_bin, seed))
-    u = Float64(h & UInt64(0x000f_ffff_ffff_ffff)) / Float64(UInt64(0x0010_0000_0000_0000))
+    h = _mix_u64(reinterpret(UInt64, lo_bin))
+    h = _mix_u64(h ⊻ reinterpret(UInt64, la_bin))
+    h = _mix_u64(h ⊻ reinterpret(UInt64, day_bin))
+    h = _mix_u64(h ⊻ reinterpret(UInt64, Int64(seed)))
+    u = Float64(h >> 11) / Float64(UInt64(1) << 53)
     return u < holdout_fraction
 end
 
@@ -508,6 +570,10 @@ function load_observation_store(
     (0.0 <= hf <= 1.0) || throw(ArgumentError(
         "holdout_fraction must be in [0, 1], got $(holdout_fraction)."
     ))
+    variable in (:temperature, :salinity) || throw(ArgumentError(
+        "Unsupported observation variable $(repr(variable)); supported variables are " *
+        ":temperature and :salinity."
+    ))
     empty_res = (
         lon = Float64[], lat = Float64[], time = Float64[],
         depth = Float64[], value = Float64[]
@@ -516,6 +582,13 @@ function load_observation_store(
     isempty(p) && return empty_res
 
     if isfile(p) && endswith(lowercase(p), ".csv")
+        # The CSV schema is lon,lat,time,depth,value: one unnamed scalar, which is
+        # temperature by convention. Selecting another variable from it is an error,
+        # not a silent fallback.
+        variable === :temperature || throw(ArgumentError(
+            "CSV observation file $(p) carries a single `value` column; cannot select " *
+            "variable $(repr(variable)). Use a Parquet store with a `$(variable)` column."
+        ))
         raw = load_observation_csv(p; t0 = t0)
         keep = trues(length(raw.lon))
         for i in eachindex(keep)
@@ -529,7 +602,9 @@ function load_observation_store(
             elseif !isnothing(lat_range) && !(lat_range[1] <= la_i <= lat_range[2])
                 keep[i] = false
             elseif hf > 0.0
-                is_ho = _cast_holdout_decision(lo_i, la_i, t_i, hf, holdout_seed)
+                is_ho = _cast_holdout_decision(
+                    lo_i, la_i, raw.time_origin_unix + t_i, hf, holdout_seed
+                )
                 keep[i] = return_holdout ? is_ho : !is_ho
             end
         end
@@ -549,7 +624,7 @@ function load_observation_store(
     isempty(pq_files) && return empty_res
 
     t0_unix = isnothing(t0) ? 0.0 : Dates.datetime2unix(t0)
-    val_col = variable === :salinity ? :salinity : :temperature
+    val_col = variable
 
     lons = Float64[]
     lats = Float64[]
@@ -590,7 +665,9 @@ function load_observation_store(
                 continue
             end
             if hf > 0.0
-                is_ho = _cast_holdout_decision(lo_f, la_f, t_rel, hf, holdout_seed)
+                is_ho = _cast_holdout_decision(
+                    lo_f, la_f, t0_unix + t_rel, hf, holdout_seed
+                )
                 (return_holdout ? is_ho : !is_ho) || continue
             end
             push!(lons, lo_f)
@@ -670,6 +747,7 @@ mutable struct GriddedObservationUpdater
     r_cells_x::Int
     r_cells_y::Int
     r_cells_z::Int
+    zc::Vector{Float64}
     inv_2lh2_x::Float64
     inv_2lh2_y::Float64
     inv_2lz2::Float64
@@ -697,10 +775,19 @@ function _build_wet_mask_and_bottom_k(grid)
         else
             hx, hy = cpu_g.Hx, cpu_g.Hy
             raw_p = Array(parent(bh_obj))
-            if size(raw_p, 1) >= nx + 2 * hx && size(raw_p, 2) >= ny + 2 * hy
-                raw_p[(1 + hx):(nx + hx), (1 + hy):(ny + hy), 1]
+            sz = size(raw_p)
+            if sz[1] == nx && sz[2] == ny
+                ndims(raw_p) == 3 ? raw_p[:, :, 1] : raw_p
+            elseif sz[1] == nx + 2 * hx && sz[2] == ny + 2 * hy
+                ndims(raw_p) == 3 ?
+                    raw_p[(1 + hx):(nx + hx), (1 + hy):(ny + hy), 1] :
+                    raw_p[(1 + hx):(nx + hx), (1 + hy):(ny + hy)]
             else
-                raw_p[1:nx, 1:ny, 1]
+                error(
+                    "bottom_height parent has size $(sz); expected ($(nx), $(ny)) " *
+                    "(interior) or ($(nx + 2 * hx), $(ny + 2 * hy)) (interior plus " *
+                    "halo ($(hx), $(hy))) for a grid of size ($(nx), $(ny))."
+                )
             end
         end
         bh = ndims(bh_raw) == 3 ? bh_raw[:, :, 1] : bh_raw
@@ -747,6 +834,17 @@ for `tracer_name` (`:T` or `:S`). `clamp_to_bottom` may be `nothing`, a `Bool`, 
 a `BitVector`/`Vector{Bool}` marking bottom-anchored observations that should snap
 to the deepest wet model cell `k_bot[i, j]`.
 Returns `nothing` when no valid observations fall inside the grid.
+
+Coordinates follow the grid: `obs.lon`/`obs.lat` are degrees on a
+`LatitudeLongitudeGrid` and metres on a planar grid. On a planar grid a planar
+`projection` converts lon/lat observations into the model frame; without one they
+are taken as already being in model coordinates.
+
+Every Gaussian kernel is truncated at three e-folding scales, and weights below
+`1e-4` are dropped. The vertical kernel uses the actual (stretched) cell-centre
+spacing in metres, so `vertical_radius_m` is a physical length at every level.
+`time_window_seconds` is widened to `3 * time_sigma_seconds` with a warning when
+it would truncate the temporal kernel sooner.
 """
 function build_gridded_observation_nudging(
     grid,
@@ -779,13 +877,20 @@ function build_gridded_observation_nudging(
     yc = Float64[Oceananigans.Grids.ynode(1, j, 1, cpu_g, Center(), Center(), Center()) for j in 1:ny]
     dx_m = nx > 1 ? abs(xc[end] - xc[1]) / (nx - 1) : 2000.0
     dy_m = ny > 1 ? abs(yc[end] - yc[1]) / (ny - 1) : 2000.0
-    planar = projection !== nothing && is_planar(projection)
-    if !planar
+    # The coordinate mode follows the grid, not the projection argument: a
+    # RectilinearGrid is metric even when no projection was supplied.
+    grid_is_geographic = cpu_g isa LatitudeLongitudeGrid
+    if grid_is_geographic
         mean_lat = 0.5 * (yc[1] + yc[end])
+        abs(mean_lat) <= 90.0 || error(
+            "Latitude axis spans $(yc[1]) to $(yc[end]) degrees, outside [-90, 90]; " *
+            "the grid does not look geographic."
+        )
         dx_m *= 111_194.9 * cosd(mean_lat)
         dy_m *= 111_194.9
     end
-    dz_mean = nz > 1 ? abs(zc[end] - zc[1]) / (nz - 1) : 15.0
+    dz_min = nz > 1 ? minimum(abs.(diff(zc))) : 15.0
+    dz_min > 0.0 || error("Vertical cell centres are not strictly separated: $(zc).")
 
     mask = qc_observations(obs.value; vmin = vmin, vmax = vmax)
     obs_i = Int32[]
@@ -806,7 +911,14 @@ function build_gridded_observation_nudging(
         v_n = Float64(obs.value[n])
         (isfinite(lo) && isfinite(la) && isfinite(t_n) && isfinite(d_n) && isfinite(v_n)) || continue
 
-        px, py = planar ? project_forward(projection, lo, la) : (lo, la)
+        px, py = if grid_is_geographic
+            (lo, la)
+        elseif projection !== nothing && is_planar(projection)
+            project_forward(projection, lo, la)
+        else
+            # Already in the planar grid's own metric coordinates.
+            (lo, la)
+        end
         (x_lo <= px <= x_hi && y_lo <= py <= y_hi) || continue
 
         ii = clamp(round(Int, (px - xc[1]) / max((xc[end] - xc[1]) / max(nx - 1, 1), 1e-12)) + 1, 1, nx)
@@ -846,9 +958,18 @@ function build_gridded_observation_nudging(
     set!(target_field, 0.0f0)
     set!(weight_field, 0.0f0)
 
+    L_z = max(Float64(vertical_radius_m), 1e-6)
     lh_cells_x = max(1.0, Float64(horizontal_radius_m) / max(dx_m, 1.0))
     lh_cells_y = max(1.0, Float64(horizontal_radius_m) / max(dy_m, 1.0))
-    lz_cells = max(0.5, Float64(vertical_radius_m) / max(dz_mean, 1.0))
+    sigma_t = max(Float64(time_sigma_seconds), 1.0)
+    t_window = Float64(time_window_seconds)
+    t_cutoff = 3.0 * sigma_t
+    if t_window < t_cutoff
+        @warn "build_gridded_observation_nudging: time_window_seconds=$(t_window) " *
+              "truncates the temporal Gaussian at $(round(t_window / sigma_t, digits = 2))σ; " *
+              "widening to 3σ = $(t_cutoff) s. All kernels are truncated at 3σ."
+        t_window = t_cutoff
+    end
 
     updater = GriddedObservationUpdater(
         tracer_name,
@@ -863,14 +984,15 @@ function build_gridded_observation_nudging(
         nx,
         ny,
         nz,
-        min(nx, ceil(Int, 2.0 * lh_cells_x)),
-        min(ny, ceil(Int, 2.0 * lh_cells_y)),
-        min(nz, max(1, ceil(Int, 2.0 * lz_cells))),
+        min(nx, ceil(Int, 3.0 * lh_cells_x)),
+        min(ny, ceil(Int, 3.0 * lh_cells_y)),
+        min(nz, max(1, ceil(Int, 3.0 * L_z / dz_min))),
+        zc,
         0.5 / (lh_cells_x^2),
         0.5 / (lh_cells_y^2),
-        0.5 / (lz_cells^2),
-        Float64(time_window_seconds),
-        0.5 / (max(Float64(time_sigma_seconds), 1.0)^2),
+        0.5 / (L_z^2),
+        t_window,
+        0.5 / (sigma_t^2),
         Float64(R) / Float64(B),
         -Inf,
         false
@@ -945,9 +1067,13 @@ function update_observation_nudging!(sim)
             i1 = max(1, ic - u.r_cells_x); i2 = min(u.nx, ic + u.r_cells_x)
             j1 = max(1, jc - u.r_cells_y); j2 = min(u.ny, jc + u.r_cells_y)
             k1 = max(1, kc - u.r_cells_z); k2 = min(u.nz, kc + u.r_cells_z)
+            z_cut = 3.0 * sqrt(0.5 / u.inv_2lz2)
             @inbounds for k in k1:k2
-                dk = k - kc
-                wz = exp(-dk * dk * u.inv_2lz2)
+                # Distance in metres between the two cell centres: the vertical
+                # grid is stretched, so one index step is not one length scale.
+                dz = u.zc[k] - u.zc[kc]
+                abs(dz) <= z_cut || continue
+                wz = exp(-dz * dz * u.inv_2lz2)
                 for j in j1:j2
                     dj = j - jc
                     wy = wz * exp(-dj * dj * u.inv_2lh2_y)
@@ -970,7 +1096,7 @@ function update_observation_nudging!(sim)
             d = den_arr[idx]
             if d > 1.0f-4
                 tgt_arr[idx] = num_arr[idx] / d
-                wgt_arr[idx] = rb > 0.0f0 ? min(1.0f0, d / (d + rb)) : min(1.0f0, d)
+                wgt_arr[idx] = min(1.0f0, d / (d + rb))
             end
         end
 

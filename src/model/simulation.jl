@@ -428,7 +428,11 @@ function _compute_advective_cfl_with_uv(
         cfl_drag = cd_drag * hypot(u_max, v_max) * Δt / max(1.0, dz_bot)
     end
 
-    return (Float64(max(cfl_adv, 0.5 * cfl_drag)), Float64(u_max), Float64(v_max))
+    # The reported Courant number is the true maximum over advection and seabed
+    # drag. Halving the drag term here (as this once did) doubles the drag the
+    # controller actually permits at a given `target_cfl`, so the documented
+    # target and the abort threshold no longer describe the same quantity.
+    return (Float64(max(cfl_adv, cfl_drag)), Float64(u_max), Float64(v_max))
 end
 
 """
@@ -1025,44 +1029,54 @@ function scalar_or_constant(x)
 end
 
 """
-    closure_field_smagarinsky_ν(model) -> Union{Nothing, Any}
+    closure_mixing_fields(model) -> Dict{Symbol, Any}
 
-Return the Smagorinsky grid eddy-viscosity field `νₑ` from `model.closure_fields` if the
-closure carries one, otherwise `nothing`.
+Every spatially varying mixing field the model's closure actually carries, keyed
+by the closure's own field names: `:νₑ` for Smagorinsky-Lilly, `:κu`/`:κc`/`:κe`
+for CATKE. Entries that are not grid `Field`s -- scalars, tuples of velocities,
+private bookkeeping prefixed with `_` -- are skipped.
 """
-function closure_field_smagarinsky_ν(model)
-    hasproperty(model, :closure_fields) || return nothing
+function closure_mixing_fields(model)
+    hasproperty(model, :closure_fields) || return Dict{Symbol, Any}()
     cfs = model.closure_fields isa Tuple ? model.closure_fields : (model.closure_fields,)
+    out = Dict{Symbol, Any}()
     for cf in cfs
         isnothing(cf) && continue
-        cf isa NamedTuple || continue
-        haskey(cf, :νₑ) || continue
-        return cf.νₑ
+        for name in propertynames(cf)
+            startswith(String(name), "_") && continue
+            val = getproperty(cf, name)
+            val isa Field || continue
+            out[name] = val
+        end
     end
-    return nothing
+    return out
 end
 
 """
     native_mixing_diagnostics(model) -> Dict{Symbol, Any}
 
-Model-native vertical mixing fields (`κ`, `ν`) promoted to `Field`s on the model's grid.
+Model-native vertical mixing fields promoted to `Field`s on the model's grid,
+plus the constant background coefficients the closure applies.
 
-The hydrodynamics uses `ScalarDiffusivity` closures, so the vertical eddy diffusivity `κ`
-and eddy viscosity `ν` that actually enter the tracer/velocity equations are *constants*.
-Reporting those constants is the only way for downstream figures to reflect the mixing the
-model really applied; re-deriving a spatially varying Richardson-number proxy in the
-visualization layer produces values that contradict the integrated physics.
+Two sources are published, under their own names so neither hides the other:
 
-If the closure exposes a prognostic grid `Field` (e.g. `NEMOTKE`, or the Smagorinsky `νₑ`
-in `closure_fields`), that `Field` is preferred, since it is then the genuinely spatially
-varying quantity the model used.
+- The spatially varying fields the closure carries in `model.closure_fields`,
+  via [`closure_mixing_fields`](@ref): CATKE's momentum viscosity `:κu` and
+  tracer diffusivity `:κc` (its TKE `:e` is a model tracer, archived with the
+  tracers); Smagorinsky-Lilly's `:νₑ`. These are the quantities that actually
+  enter the tendency equations.
+- The constant background `:κ`/`:ν` of a `ScalarDiffusivity`-style closure, via
+  [`closure_diffusivity_constants`](@ref), filled as uniform `Field`s.
+
+A closure that exposes nothing usable yields an empty dictionary. Fields keep
+their native staggering (CATKE's coefficients live on vertical faces), so a
+consumer must read each field's location rather than assume the tracer grid.
 
 # Inputs
 - `model`: Oceananigans `AbstractModel` (e.g. `HydrostaticFreeSurfaceModel`).
 
 # Outputs
-- `Dict{Symbol, Any}`: `:κ` and/or `:ν` mapped to grid `Field`s, restricted to whatever the
-  closure can supply. Empty when the closure exposes nothing usable.
+- `Dict{Symbol, Any}`: closure field names mapped to grid `Field`s.
 """
 function native_mixing_diagnostics(model)
     out = Dict{Symbol, Any}()
@@ -1072,13 +1086,8 @@ function native_mixing_diagnostics(model)
     isnothing(κ_val) || (out[:κ] = fill_field_const(grid, κ_val))
     isnothing(ν_val) || (out[:ν] = fill_field_const(grid, ν_val))
 
-    # A Smagorinsky closure carries a prognostic eddy viscosity `νₑ` in `closure_fields`.
-    # It is published under its own key rather than overwriting the constant background `ν`,
-    # so downstream consumers can see both the prescribed and the turbulent contribution
-    # instead of having one silently replace the other.
-    νₑ = closure_field_smagarinsky_ν(model)
-    if !isnothing(νₑ) && occursin("Field", string(typeof(νₑ).name.wrapper))
-        out[:νₑ] = νₑ
+    for (name, field) in closure_mixing_fields(model)
+        out[name] = field
     end
 
     return out
@@ -1177,6 +1186,11 @@ column beyond the interior at the top and bottom. Two details matter here:
   off. Clamping makes the halo a constant extension of the nearest interior cell, so the boundary
   gradient collapses to zero instead of being garbage.
 
+A tracer outside the polynomial's range (`-5 ≤ T ≤ 45` °C, `0 ≤ S ≤ 50`) or a non-finite
+density is *not* replaced by the reference density: it is written as `NaN` and reported
+with the count and first location, so a corrupted tracer stays visible instead of
+acquiring a plausible-looking density.
+
 The fill is always performed on the **host** and copied to the destination array, including on a
 GPU run. Two reasons: the TEOS-10 polynomial carries a coefficient vector, so `eos` is not `isbits`
 and cannot be captured inside a GPU kernel; and calling `ρ` elementwise over `T`/`S` scalar-indexes
@@ -1226,18 +1240,31 @@ function fill_seawater_density!(ρ_field, model)
     iy = (first(ax2) + (length(ax2) - Ny) ÷ 2) : (first(ax2) + (length(ax2) - Ny) ÷ 2 + Ny - 1)
     iz = (first(ax3) + (length(ax3) - Nz) ÷ 2) : (first(ax3) + (length(ax3) - Nz) ÷ 2 + Nz - 1)
 
+    n_invalid = 0
+    first_invalid = nothing
     @inbounds for k in iz, j in iy, i in ix
         k_phys = k - first(iz) + 1
         z = Float64(Oceananigans.Grids.znode(k_phys, cpu_grid, Center()))
         Ti = Float64(T_in[i, j, k])
         Si = Float64(S_in[i, j, k])
 
-        value = (isfinite(Ti) && isfinite(Si) &&
-                 -5.0 <= Ti <= 45.0 && 0.0 <= Si <= 50.0) ?
-                ρ(Ti, Si, z, eos) :
-                Float64(eos.reference_density)
+        in_range = isfinite(Ti) && isfinite(Si) &&
+                   -5.0 <= Ti <= 45.0 && 0.0 <= Si <= 50.0
+        value = in_range ? ρ(Ti, Si, z, eos) : NaN
+        if !isfinite(value)
+            # No substitution by the reference density: a value outside the
+            # polynomial's range is archived as NaN so it is visible, and reported.
+            n_invalid += 1
+            if first_invalid === nothing
+                first_invalid = (i = i, j = j, k = k_phys, T = Ti, S = Si)
+            end
+        end
+        host[i, j, k] = isfinite(value) ? value : NaN
+    end
 
-        host[i, j, k] = isfinite(value) ? value : Float64(eos.reference_density)
+    if n_invalid > 0
+        @warn "Seawater density diagnostic: $(n_invalid) point(s) have out-of-range or " *
+              "non-finite T/S and are archived as NaN. First at $(first_invalid)."
     end
 
     # Extrapolate bottom and top interior slices into vertical halos so centered
@@ -1410,7 +1437,7 @@ end
         adaptive_time_step::Bool = false,
         target_cfl::Real = 0.2,
         max_Δt::Real = 12.0,
-        min_Δt::Real = 10.0,
+        min_Δt::Real = 5.0,
         cd_drag::Real = 2.5e-3,
         progress_schedule::Union{Real, Int} = 20,
         enable_output::Bool = true,
@@ -1425,7 +1452,8 @@ end
         cleanup_checkpoints::Bool = true,
         pickup::Union{Bool, Symbol, String, Int} = :auto,
         watchdog::Bool = true,
-        divergence_velocity_limit::Real = 20.0
+        divergence_velocity_limit::Real = 20.0,
+        max_current_speed::Union{Nothing, Real} = nothing
     )
 
 Configure an Oceananigans `Simulation` with progress callbacks, CFL monitoring,
@@ -1448,7 +1476,10 @@ multistage schemes subject to the CFL condition:
 - `target_cfl::Real`: Target CFL number when `adaptive_time_step` is enabled.
 - `max_Δt::Real`: Maximum allowed time step in seconds (default `12.0` to ensure
   high-order WENO stability across immersed step bathymetry).
-- `min_Δt::Real`: Minimum allowed time step in seconds (default `0.1`). If the wizard attempts to scale below this floor to preserve CFL, it implies spatial divergence.
+- `min_Δt::Real`: Minimum allowed time step in seconds (default `5.0`; the TOML
+  `min_dt_seconds` overrides it). If the controller cannot meet the CFL target above
+  this floor, the run is pinned at the floor and warns; it aborts only when the CFL
+  exceeds 1 even there.
 - `cd_drag::Real`: The quadratic seabed friction coefficient the model applies as a
   `BulkDrag` bottom boundary condition (default `2.5e-3`). It is passed to the Courant
   estimator so that the step controller protects the drag the model actually has.
@@ -1475,6 +1506,10 @@ multistage schemes subject to the CFL condition:
   the JLD2 output snapshots (default `true`). Set `false` to reduce file size.
 - `divergence_velocity_limit::Real`: Maximum permissible fluid velocity threshold before
   raising divergence error (default 20.0 m/s).
+- `max_current_speed::Union{Nothing, Real}`: Optional horizontal-speed warning
+  threshold for the stability watchdog (default `nothing`, which keeps the 5 m/s
+  warning). It is a warning level, never an abort: the abort threshold remains
+  `divergence_velocity_limit`.
 
 # Outputs
 - `Simulation`: Ready-to-run Oceananigans simulation instance.
@@ -1490,7 +1525,7 @@ function setup_hydrodynamic_simulation(
     adaptive_time_step::Bool = false,
     target_cfl::Real = 0.2,
     max_Δt::Real = 12.0,
-    min_Δt::Real = 0.1,
+    min_Δt::Real = 5.0,
     cd_drag::Real = 2.5e-3,
     progress_schedule::Union{Real, Int} = 20,
     enable_output::Bool = true,
@@ -1507,6 +1542,7 @@ function setup_hydrodynamic_simulation(
     pickup::Union{Bool, Symbol, String, Int} = :auto,
     watchdog::Bool = true,
     divergence_velocity_limit::Real = 20.0,
+    max_current_speed::Union{Nothing, Real} = nothing,
     target_wave_cfl::Real = 0.5,
     projection = nothing
 )
@@ -1554,6 +1590,24 @@ function setup_hydrodynamic_simulation(
         end
     else
         pickup
+    end
+
+    # Sea ice is not part of the Oceananigans checkpoint: `h_ice` lives outside the
+    # model fields, so a restarted run begins with zero ice. The bookkeeping clock is
+    # still synchronised with the checkpoint time, so the first thermodynamic update
+    # integrates one callback interval rather than the whole elapsed run.
+    if haskey(_MODEL_SEA_ICE, model)
+        sea_ice_state = _MODEL_SEA_ICE[model]
+        pickup_file = if resolved_pickup isa AbstractString && isfile(resolved_pickup)
+            resolved_pickup
+        elseif resolved_pickup === true && !isnothing(latest_cp)
+            latest_cp
+        else
+            nothing
+        end
+        if !isnothing(pickup_file)
+            sea_ice_state.last_update_time = inspect_hydrodynamic_checkpoint(pickup_file).time
+        end
     end
 
     # Determine whether to overwrite or append to existing diagnostic output file
@@ -1706,6 +1760,7 @@ function setup_hydrodynamic_simulation(
     # growth being controlled is exponential, so a controller limited to a 0.5x change every
     # fifth iteration cannot catch up once it starts falling behind.
     last_uv_cache = Ref((0.0, 0.0, -1))
+    clamp_warned = Ref(false)
     if adaptive_time_step
         adapt_fn = function (s)
             cfl, u_max_cfl, v_max_cfl = _compute_advective_cfl_with_uv(
@@ -1725,7 +1780,9 @@ function setup_hydrodynamic_simulation(
             dt_max = Float64(max_Δt)
             if cfl > 0.0
                 # Scale toward target_cfl, capped at 0.5x..2.0x per step and bounded by
-                # [min_Δt, max_Δt]; throw if CFL exceeds 1.0 even at min_Δt.
+                # [min_Δt, max_Δt]. `cfl` is the true maximum Courant number (advection,
+                # vertical motion and seabed drag), so a CFL above 1 even at min_Δt is a
+                # genuine stability failure rather than a target miss.
                 cfl_at_min = cfl * (dt_min / s.Δt)
                 if cfl_at_min > 1.0
                     error(
@@ -1733,9 +1790,24 @@ function setup_hydrodynamic_simulation(
                         "(CFL=$(round(cfl_at_min, sigdigits = 4)))."
                     )
                 end
-                scaled_dt = s.Δt * (target_cfl / cfl)
-                step_dt = min(2.0 * s.Δt, max(0.5 * s.Δt, scaled_dt))
+                Δt_old = s.Δt
+                scaled_dt = Δt_old * (target_cfl / cfl)
+                step_dt = min(2.0 * Δt_old, max(0.5 * Δt_old, scaled_dt))
                 s.Δt = max(dt_min, min(dt_max, step_dt))
+                if s.Δt > step_dt
+                    # The floor raised Δt above what the CFL asked for. Warn once per
+                    # pinned episode when the achieved CFL is still above the target,
+                    # instead of silently integrating at the floor.
+                    cfl_now = cfl * (s.Δt / Δt_old)
+                    if cfl_now > Float64(target_cfl) && !clamp_warned[]
+                        @warn "Adaptive time step is pinned at min_Δt=$(dt_min) s " *
+                              "(CFL=$(round(cfl_now, sigdigits = 4)) > target " *
+                              "$(target_cfl)); the flow needs a smaller step than the floor allows."
+                        clamp_warned[] = true
+                    end
+                else
+                    clamp_warned[] = false
+                end
             else
                 # Zero-flow state: allow Δt to ramp smoothly up to dt_max.
                 s.Δt = max(dt_min, min(dt_max, 2.0 * s.Δt))
@@ -1782,8 +1854,9 @@ function setup_hydrodynamic_simulation(
                 (Float64(maximum(abs, u_int)), Float64(maximum(abs, v_int)))
             end
             spd_max = max(u_max, v_max)
+            warn_limit = isnothing(max_current_speed) ? 5.0 : Float64(max_current_speed)
             # Only allocate / locate the 3D peak index when a threshold or NaN is triggered.
-            if isnan(spd_max) || isinf(spd_max) || spd_max > 5.0 || spd_max > divergence_velocity_limit
+            if isnan(spd_max) || isinf(spd_max) || spd_max > warn_limit || spd_max > divergence_velocity_limit
                 loc = if u_max >= v_max || isnan(u_max)
                     _findmax_abs(u_int)[2]
                 else
@@ -1805,12 +1878,13 @@ function setup_hydrodynamic_simulation(
                         "max(|u|,|v|) = $(round(spd_max, digits=2)) m/s at iteration $(iteration(s)) " *
                         "($(prettytime(s))), located at $(loc_str)."
                     )
-                elseif spd_max > 5.0 && (iteration(s) % 50 == 0)
+                elseif spd_max > warn_limit && (iteration(s) % 50 == 0)
                     lon_loc, lat_loc, dep_loc = velocity_peak_location(s, loc; coords = coords_cached)
                     loc_str = format_geographic_location(lon_loc, lat_loc, dep_loc; planar = planar_cached)
                     @warn(
                         "Elevated interior velocity magnitude: max(|u|,|v|) = " *
-                        "$(round(spd_max, digits=2)) m/s at iteration $(iteration(s)) ($(prettytime(s))), " *
+                        "$(round(spd_max, digits=2)) m/s exceeds the warning threshold " *
+                        "$(warn_limit) m/s at iteration $(iteration(s)) ($(prettytime(s))), " *
                         "located at $(loc_str)."
                     )
                 end
@@ -1834,8 +1908,8 @@ function setup_hydrodynamic_simulation(
         end
 
         if include_diagnostics
-            # Model-native vertical mixing, written on the tracer (centre) grid so the
-            # consumer never has to de-stagger or guess at halos for these fields.
+            # Model-native vertical mixing, published under the closure's own field
+            # names at their native staggering (CATKE's coefficients are face fields).
             merge!(outputs_dict, native_mixing_diagnostics(model))
 
             # Model-native stratification (ρ, N²) and vorticity (ζ), evaluated by
@@ -1927,7 +2001,7 @@ function setup_hydrodynamic_simulation(
     if haskey(_MODEL_SEA_ICE, model)
         sim.callbacks[:sea_ice_updater] = Oceananigans.Callback(
             update_sea_ice!,
-            TimeInterval(3600.0)
+            TimeInterval(_SEA_ICE_UPDATE_INTERVAL)
         )
     end
 
@@ -2241,13 +2315,12 @@ function create_flow_interpolator_from_jld2 end
 
 Return every archive belonging to one simulation, in chronological part order.
 
-A run that is extended writes a NEW file rather than appending, because `JLD2Writer`
-re-serialises the model properties (`serialized/coriolis`, `buoyancy`, `closure`, and the
-grid entries) unconditionally whenever it opens a file. Reopening an archive it previously
-wrote therefore raises `a group or dataset named rotation_rate is already present`. There is
-no append mode in this writer: `overwrite_existing` only decides whether the file is removed
-first. So each part is written once and never reopened, and the parts must be stitched
-together on read.
+A run that is extended appends to its existing archive: Oceananigans' `JLD2Writer`
+(0.113) opens an existing file in append mode when `overwrite_files = false`, which
+is the mode the pickup path uses, so the base file keeps growing rather than being
+rewritten. Archives split into `_partN` files by the writer's file-splitting option,
+or left by older runs, still exist on disk, so the parts are stitched together here
+on read.
 
 Naming is `<base>_partN.jld2`, ordered **numerically**. Sorting the suffixes as strings
 would place `_part10` before `_part2`, and the resulting time axis would run backwards at
@@ -2317,14 +2390,13 @@ if !isfile(jld2_filepath)
         error("Simulation output file not found at: $(jld2_filepath)")
     end
 
-# A run extended past its first length writes a NEW `_partN` archive rather than
-    # reopening the previous one: `JLD2Writer` re-serialises `serialized/coriolis`,
-    # `buoyancy`, `closure` and the grid entries every time it opens a file, so reopening an
-    # archive it wrote before raises `a group or dataset named rotation_rate is already
-    # present`. `overwrite_existing` only decides whether the file is deleted first, so there
-    # is no append mode. The parts are stitched here, in one place, rather than in each
-    # reader that opens this file -- otherwise the compatibility check and the time-span
-    # query would each describe part 1 alone.
+    # An archive may be split into several files: the JLD2 writer's file-splitting
+    # option renames the first part and continues in `_partN` files, and older runs left
+    # them under `parts/`. Current runs append to one file (0.113's writer opens an
+    # existing file in append mode when `overwrite_files = false`, which is what pickup
+    # uses), but split archives still exist on disk. They are stitched here, in one
+    # place, rather than in each reader that opens this file -- otherwise the
+    # compatibility check and the time-span query would each describe part 1 alone.
     parts = resolve_hydro_model_paths(jld2_filepath)
     multi = length(parts) > 1
 
@@ -2357,7 +2429,14 @@ if !isfile(jld2_filepath)
             else
                 [parse(Float64, k) for k in ks]
             end
-            length(t) == length(ks) || (t = t[1:min(length(t), length(ks))])
+            if length(t) != length(ks)
+                error(
+                    "JLD2 file $(p): 'timeseries/t' holds $(length(t)) time(s) but " *
+                    "'timeseries/u' holds $(length(ks)) snapshot key(s). Refusing to " *
+                    "truncate one to the other: the temporal axis would silently " *
+                    "disagree with the fields it indexes."
+                )
+            end
             part_keys[pi] = ks
             part_times[pi] = t
         end

@@ -60,10 +60,17 @@ function _project_grid_2d(
         ty = clamp((la - lats[ja]) / max(lats[ja + 1] - lats[ja], 1e-12), 0.0, 1.0)
         v00 = Float64(field[ia, ja]); v10 = Float64(field[ia + 1, ja])
         v01 = Float64(field[ia, ja + 1]); v11 = Float64(field[ia + 1, ja + 1])
-        if isfinite(v00) && isfinite(v10) && isfinite(v01) && isfinite(v11)
-            out[ii, jj] = (1 - tx) * (1 - ty) * v00 + tx * (1 - ty) * v10 +
-                          (1 - tx) * ty * v01 + tx * ty * v11
+        # Renormalize across the finite corners, as the main output path does: a
+        # wet cell beside one dry corner is still a value, not a hole.
+        num = 0.0
+        den = 0.0
+        for (w, val) in (((1 - tx) * (1 - ty), v00), (tx * (1 - ty), v10),
+                         ((1 - tx) * ty, v01), (tx * ty, v11))
+            isfinite(val) || continue
+            num += w * val
+            den += w
         end
+        den > 0.0 && (out[ii, jj] = num / den)
     end
     return (x_km = x_km, y_km = y_km, data = out)
 end
@@ -195,17 +202,20 @@ function main()
     p_sum = _project_grid_2d(lons, lats, read_Tbot(d_sum), proj)
 
     fig2 = Figure(size = (1280, 560), fontsize = 12)
+    # Scale the colour range to the data instead of saturating above a fixed cap.
+    finite_vals = filter(isfinite, vcat(vec(p_win.data), vec(p_sum.data)))
+    crange = isempty(finite_vals) ? (-1.5, 11.0) : extrema(finite_vals)
     ax2a = Axis(fig2[1, 1]; title = "Bottom Temperature — 2020-03-15 (Winter)",
         xlabel = "Along-shelf x (km, LCC)", ylabel = "Cross-shelf y (km, LCC)", aspect = DataAspect())
     hm2 = heatmap!(ax2a, p_win.x_km, p_win.y_km, p_win.data;
-        colormap = Reverse(:RdYlBu), colorrange = (-1.5, 11.0), nan_color = :transparent)
+        colormap = Reverse(:RdYlBu), colorrange = crange, nan_color = :transparent)
     _draw_coast!(ax2a, segs)
     xlims!(ax2a, p_win.x_km[1], p_win.x_km[end]); ylims!(ax2a, p_win.y_km[1], p_win.y_km[end])
 
     ax2b = Axis(fig2[1, 2]; title = "Bottom Temperature — 2020-08-15 (Summer)",
         xlabel = "Along-shelf x (km, LCC)", ylabel = "", aspect = DataAspect())
     heatmap!(ax2b, p_sum.x_km, p_sum.y_km, p_sum.data;
-        colormap = Reverse(:RdYlBu), colorrange = (-1.5, 11.0), nan_color = :transparent)
+        colormap = Reverse(:RdYlBu), colorrange = crange, nan_color = :transparent)
     _draw_coast!(ax2b, segs)
     xlims!(ax2b, p_sum.x_km[1], p_sum.x_km[end]); ylims!(ax2b, p_sum.y_km[1], p_sum.y_km[end])
     Colorbar(fig2[1, 3], hm2; label = "Bottom Temperature (°C)")

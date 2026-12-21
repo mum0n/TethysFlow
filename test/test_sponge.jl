@@ -5,6 +5,7 @@
 using Test
 using Oceananigans
 using TethysFlow
+using Tethys: TethysClimateData
 const TethysFlow = TethysFlow
 
 @testset "Sponge Relaxation" begin
@@ -155,7 +156,7 @@ const TethysFlow = TethysFlow
         coastal_arr[2, :, 1] .= 1.5   # cold nearshore water adjacent to land at i=1
         coastal_arr[4, :, 1] .= 22.0  # warm offshore water
         coastal_arr[3, :, 1] .= 8.0
-        Tethys._fill_boundary_horizontal_nans!(coastal_arr, 5)
+        TethysClimateData._fill_boundary_horizontal_nans!(coastal_arr, 5)
         @test isapprox(coastal_arr[1, 2, 1], 1.5; atol = 1e-10)
 
         # 4. NaN-normalized geographic reprojection does not bleed 0.0 from masked solid-bed corners
@@ -187,8 +188,9 @@ const TethysFlow = TethysFlow
         u_arr_cfl[:, :, 1] .= 0.1  # slow bottom flow over 20 m layer
         u_arr_cfl[:, :, 2] .= 2.0  # fast wind-driven surface flow in 3 m layer
         Oceananigans.set!(mdl_cfl, u = u_arr_cfl, v = 0.0)
-        # Advective CFL = 2.0 * 600 / 2000 = 0.60; bottom drag = 0.5 * 0.02 * 0.1 * 600 / 20 = 0.03
-        # (Old bug gave 0.5 * 0.02 * 2.0 * 600 / 3.0 = 4.0!)
+        # Advective CFL = 2.0 * 600 / 2000 = 0.60; seabed drag = 0.02 * 0.1 * 600 / 20 = 0.006,
+        # so the composite is advective. Pairing the surface jet with the 3 m surface layer
+        # (where no seabed face exists) would give 0.02 * 2.0 * 600 / 3.0 = 8.0.
         cfl_600 = TethysFlow.compute_advective_cfl(mdl_cfl, 600.0; cd_drag = 0.02)
         @test isapprox(cfl_600, (2.0 * 600.0) / 2000.0; rtol = 1e-5)
 

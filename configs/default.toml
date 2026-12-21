@@ -58,7 +58,7 @@ obc_type = "flather_chapman"  # "flather_chapman", "radiation", or "clamped"
 ocean_boundary_source = "synthetic" # "glorys12v1", "woa23", "hycom", or "synthetic"
 # The sponge band's width is [domain] buffer_km: the band the model relaxes
 # toward the prescribed ocean lives in the margin beyond the study area, so
-# it is the same quantity, and the band in degrees is derived from it.
+# it is the same quantity, and the band in metres is derived from it.
 sponge_timescale_seconds = 3600.0 # Relaxation timescale in seconds (1 hour)
 u_inflow = -0.15              # Prescribed background zonal inflow velocity (m/s)
 v_inflow = 0.05               # Prescribed background meridional inflow velocity (m/s)
@@ -88,7 +88,7 @@ s2_v_amp = 0.0                  # Unused with tpxo9 source
 
 [hydrodynamics]
 # Numerical solver controls and time-stepping
-sim_duration_hours = 72.0     # Total simulation duration in hours
+sim_duration_hours = 72.0     # Simulation duration after spin-up, in hours
 sim_dt_seconds = 60.0         # Initial numerical time step in seconds
 min_dt_seconds = 5.0          # Minimum allowable time step floor (seconds)
 max_dt_seconds = 300.0        # Maximum allowable time step ceiling (seconds)
@@ -99,10 +99,9 @@ surface_heat_flux = 50.0      # Prescribed surface heat flux (W/m^2)
 # The quadratic seabed friction coefficient. Applied to the model as a `BulkDrag` bottom
 # boundary condition, and the drag the adaptive step controller protects.
 cd_drag = 2.5e-3
-max_current_speed = 3.0       # Current speed ceiling in m/s (negative disables clamp)
 max_flow_snapshots = 400      # Snapshot memory retention limit (0 = all)
+max_current_speed = 3.0      # Horizontal-speed warning limit in m/s (non-positive: 5 m/s)
 spinup_hours = 0.0            # Spinup duration before saving outputs (hours)
-allow_analytical_fallback = false # Fall back to synthetic jet if inputs unavailable
 hydro_model_file = ""         # Hydrodynamic checkpoint file (input or output)
 reuse_hydro = false           # Reuse existing flow fields if found on disk
 

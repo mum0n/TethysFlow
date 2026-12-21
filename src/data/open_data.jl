@@ -343,10 +343,14 @@ function read_wind_stress(filepath::AbstractString)
         end
     end
 
-    tau_x = count > 0 ? (sum_x / count) * scale : 0.0
-    tau_y = count > 0 ? (sum_y / count) * scale : 0.0
+    count > 0 || error(
+        "Wind stress file $(filepath) contains no finite tau_x/tau_y pairs; " *
+        "refusing to substitute zero wind stress."
+    )
+    tau_x = (sum_x / count) * scale
+    tau_y = (sum_y / count) * scale
     tau_max = max_mag * scale
-    mean_mag = count > 0 ? (sum_mag / count) * scale : 0.0
+    mean_mag = (sum_mag / count) * scale
     speed10_rms = _wind_speed_from_stress_inline(mean_mag)
     return (
         tau_x = tau_x,
@@ -827,7 +831,14 @@ function _spatial_mean_series_chunked(var, nt::Int; time_dim::Int = ndims(var), 
                     n += 1
                 end
             end
-            means[k] = n > 0 ? s / n : 0.0
+            # An all-missing time slice has no mean. Substituting 0.0 would turn
+            # absent forcing into calm/clear conditions, which is a different
+            # physical statement; report the gap instead.
+            n > 0 || error(
+                "No finite values in time slice $(k) (time dimension $(time_dim), " *
+                "slice size $(size(sl))); refusing to substitute zero forcing."
+            )
+            means[k] = s / n
         end
     end
     return means
@@ -868,7 +879,11 @@ function _spatial_mean_mag_series_chunked(
                     n += 1
                 end
             end
-            means[k] = n > 0 ? s / n : 0.0
+            n > 0 || error(
+                "No finite tau_x/tau_y values in time slice $(k) (time dimensions " *
+                "$(time_dim_x)/$(time_dim_y)); refusing to substitute zero wind stress."
+            )
+            means[k] = s / n
         end
     end
     return means
@@ -880,7 +895,8 @@ function _validate_bulk_forcing_series(
     ps_mean::Vector{Float64},
     rh_mean::Vector{Float64},
     cc_mean::Vector{Float64};
-    cc_units::AbstractString = ""
+    cc_units::AbstractString = "",
+    rh_units::AbstractString = ""
 )
     all(>(200.0), ta_mean) ||
         throw(ArgumentError("air_temperature in $(wind_file) must be in Kelvin (> 200 K)."))
@@ -892,6 +908,18 @@ function _validate_bulk_forcing_series(
         throw(ArgumentError(
             "relative_humidity in $(wind_file) must be in percent [0, 100]."
         ))
+    # A 0-1 fraction passes the [0, 100] range test but means 0.8 % rather than
+    # 80 %. The unit attribute and the value range together identify it.
+    rh_u = lowercase(strip(String(rh_units)))
+    rh_fraction_unit = rh_u in ("1", "fraction", "dimensionless", "ratio")
+    max_rh = isempty(rh_mean) ? 0.0 : maximum(rh_mean)
+    if !isempty(rh_mean) && (rh_fraction_unit || max_rh <= 1.0)
+        throw(ArgumentError(
+            "relative_humidity in $(wind_file) has units='$(rh_units)' and maximum " *
+            "$(max_rh), which is a 0-1 fraction, not percent. Convert it to " *
+            "[0, 100] % before use; it is not rescaled silently."
+        ))
+    end
     all(c -> 0.0 <= c <= 100.0, cc_mean) ||
         throw(ArgumentError(
             "cloud_fraction in $(wind_file) must be in [0, 1] or [0, 100]."
@@ -968,6 +996,14 @@ function _regrid_atmo_3d_to_model_lattice(
         c_end = min(c_start + chunk_size - 1, nt)
         raw_chunk = Array(selectdim(ga.data, tdim, c_start:c_end))
         ord = perm == [1, 2, 3] ? raw_chunk : permutedims(raw_chunk, perm)
+        # A pointwise NaN/Inf in the source would be interpolated into the model
+        # lattice and silently poison the forcing; reject the chunk instead.
+        n_bad = count(v -> ismissing(v) || !isfinite(v), ord)
+        n_bad == 0 || error(
+            "Atmospheric variable '$(var_name)' contains $(n_bad) missing or " *
+            "non-finite values in time steps $(c_start):$(c_end); refusing to " *
+            "interpolate them into the surface forcing."
+        )
         @inbounds for (local_t, k_t) in enumerate(c_start:c_end)
             for j in 1:ny_m, i in 1:nx_m
                 a0 = p_lon[ix0[i, j]]; a1 = p_lon[ix1[i, j]]
@@ -1047,9 +1083,12 @@ function build_bulk_surface_flux(
             sw_mean = _spatial_mean_series_chunked(ds.variables["sw_down"].data, nt; time_dim = tdim("sw_down"))
             cc_raw = get(ds.variables["cloud_fraction"].attrs, "units", "")
             cc_u = (cc_raw === nothing || ismissing(cc_raw)) ? "" : string(cc_raw)
+            rh_raw = get(ds.variables["relative_humidity"].attrs, "units", "")
+            rh_u = (rh_raw === nothing || ismissing(rh_raw)) ? "" : string(rh_raw)
             cc_scale = ((lowercase(strip(cc_u)) in ("1", "fraction", "dimensionless") || isempty(strip(cc_u))) &&
                         !isempty(cc_mean) && maximum(cc_mean) <= 1.0) ? 100.0 : 1.0
-            _validate_bulk_forcing_series(wind_file, ta_mean, ps_mean, rh_mean, copy(cc_mean); cc_units = cc_u)
+            _validate_bulk_forcing_series(wind_file, ta_mean, ps_mean, rh_mean, copy(cc_mean);
+                                          cc_units = cc_u, rh_units = rh_u)
 
             # Use 2D spatiotemporal GPU lattice when `grid` is supplied and dataset is 3D with spatial variance
             if grid !== nothing && ndims(ds.variables["tau_x"].data) == 3 &&
@@ -1058,6 +1097,12 @@ function build_bulk_surface_flux(
                 lats_s = Float64.(first(Tethys.axis(ds, :lat)))
                 sl_ta = Array(selectdim(ds.variables["air_temperature"].data, tdim("air_temperature"), 1))
                 sl_tx = Array(selectdim(ds.variables["tau_x"].data, tdim("tau_x"), 1))
+                n_bad_slice = count(v -> ismissing(v) || !isfinite(v), sl_ta) +
+                              count(v -> ismissing(v) || !isfinite(v), sl_tx)
+                n_bad_slice == 0 || error(
+                    "Atmospheric surface fields contain $(n_bad_slice) missing or " *
+                    "non-finite values at the first time step; refusing to build the forcing."
+                )
                 has_spatial_var = (maximum(sl_ta) - minimum(sl_ta) > 1e-4) ||
                                   (maximum(sl_tx) - minimum(sl_tx) > 1e-9)
                 if has_spatial_var && length(lons_s) >= 2 && length(lats_s) >= 2
@@ -1212,7 +1257,10 @@ function build_bulk_surface_flux(
             sw_mean = _spatial_mean_series_chunked(ds["sw_down"], nt; time_dim = nc_tdim("sw_down"))
             cc_raw = get(ds["cloud_fraction"].attrib, "units", "")
             cc_u = (cc_raw === nothing || ismissing(cc_raw)) ? "" : string(cc_raw)
-            _validate_bulk_forcing_series(wind_file, ta_mean, ps_mean, rh_mean, cc_mean; cc_units = cc_u)
+            rh_raw = get(ds["relative_humidity"].attrib, "units", "")
+            rh_u = (rh_raw === nothing || ismissing(rh_raw)) ? "" : string(rh_raw)
+            _validate_bulk_forcing_series(wind_file, ta_mean, ps_mean, rh_mean, cc_mean;
+                                          cc_units = cc_u, rh_units = rh_u)
             tau_mean = _spatial_mean_mag_series_chunked(
                 ds["tau_x"],
                 ds["tau_y"],

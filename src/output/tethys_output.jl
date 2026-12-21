@@ -139,43 +139,62 @@ function _update_existing_store_compressor!(
 end
 
 """
+    _set_zarr_fill_value!(zarr_file::AbstractString, fill_value) -> Bool
+
+Rewrite one Zarr v2 `.zarray` metadata file so an unset (`null`) `fill_value`
+becomes `fill_value`. The metadata is parsed and re-encoded as JSON instead of
+being patched as text, and Zarr v2's encoding of the special float is used:
+`"NaN"` is a JSON string, `-1.0` a number.
+
+Returns `true` when the file was changed. A malformed file, a `NaN` target on a
+non-floating array, or a write failure is reported and leaves the file untouched.
+"""
+function _set_zarr_fill_value!(zarr_file::AbstractString, fill_value)
+    isfile(zarr_file) || return false
+    meta = try
+        JSON3.read(read(zarr_file, String), Dict{String, Any})
+    catch err
+        @warn "Could not parse Zarr metadata $(zarr_file); fill_value left unchanged." exception = err
+        return false
+    end
+    haskey(meta, "fill_value") || return false
+    meta["fill_value"] === nothing || return false
+    if fill_value isa AbstractString
+        dtype = String(get(meta, "dtype", ""))
+        if !occursin("f", dtype)
+            @warn "Refusing a NaN fill value for non-floating Zarr array $(zarr_file) (dtype = $(dtype))."
+            return false
+        end
+    end
+    meta["fill_value"] = fill_value
+    try
+        write(zarr_file, JSON3.write(meta))
+    catch err
+        @warn "Could not write Zarr metadata $(zarr_file); fill_value left unchanged." exception = err
+        return false
+    end
+    return true
+end
+
+"""
     _ensure_store_fill_values!(
         store_path::AbstractString,
         field_names::Vector{String}
     )
 
 Ensure `.zarray` metadata files in `store_path` specify explicit `fill_value` entries
-(`"NaN"` for 4D floating-point fields and `-1.0` for `time`) rather than `null`, preventing
-`Zarr.jl` from throwing `ArgumentError` when reading or writing partial tail chunks.
+(Zarr v2's `"NaN"` for 4D floating-point fields and `-1.0` for `time`) rather than
+`null`, preventing `Zarr.jl` from throwing `ArgumentError` when reading or writing
+partial tail chunks. Failures are reported, not swallowed.
 """
 function _ensure_store_fill_values!(
     store_path::AbstractString,
     field_names::Vector{String}
 )
     for name in field_names
-        zarr_file = joinpath(store_path, name, ".zarray")
-        if isfile(zarr_file)
-            try
-                raw = read(zarr_file, String)
-                updated = replace(raw, r"\"fill_value\"\s*:\s*null" => "\"fill_value\":\"NaN\"")
-                if updated != raw
-                    write(zarr_file, updated)
-                end
-            catch
-            end
-        end
+        _set_zarr_fill_value!(joinpath(store_path, name, ".zarray"), "NaN")
     end
-    time_zarr = joinpath(store_path, "time", ".zarray")
-    if isfile(time_zarr)
-        try
-            raw = read(time_zarr, String)
-            updated = replace(raw, r"\"fill_value\"\s*:\s*null" => "\"fill_value\":-1.0")
-            if updated != raw
-                write(time_zarr, updated)
-            end
-        catch
-        end
-    end
+    _set_zarr_fill_value!(joinpath(store_path, "time", ".zarray"), -1.0)
     return nothing
 end
 
@@ -220,6 +239,9 @@ mutable struct TethysOutputCallback
     # Optional maximum water depth (m) to archive. Depths deeper than this (e.g. > 400 m)
     # are subsampled out to reduce vertical array volume by up to 50% for epipelagic larval drift.
     max_save_depth::Float64
+    # Significand bits kept when Float32 fields are rounded before writing. 23 keeps
+    # every bit (lossless); the default trades ~1e-4 relative precision for volume.
+    mantissa_bits::Int
     # Optional Blosc compressor configured for Zarr array creation and appending.
     compressor::Any
     # Optional coordinate projection for reprojection from planar computational grid
@@ -243,12 +265,15 @@ end
 """
     TethysOutputCallback(output_dir, interval, model; fields = ("u","v","w","T"),
                           resume = false, spinup_seconds = 0.0, max_save_depth = Inf,
+                          mantissa_bits = DEFAULT_MANTISSA_BITS,
                           compressor = nothing, projection = nothing, domain_lon = nothing,
                           domain_lat = nothing, target_lons = nothing, target_lats = nothing,
                           reproject = true)
 
 Construct the output writer for one run. A fresh run clears the store and starts at slice 0.
 `resume = true` keeps the store and continues from however many slices it already holds.
+`mantissa_bits` is the number of Float32 significand bits kept when fields are rounded
+before writing (`23` is lossless; the default is `DEFAULT_MANTISSA_BITS`).
 When `projection` is supplied for a planar model and `reproject = true`, flow fields and
 immersed seabed bathymetry are reprojected onto a regular geographic WGS84 `(lon, lat)` grid,
 and velocity vectors are unrotated to true geographic East and North directions.
@@ -258,6 +283,7 @@ function TethysOutputCallback(output_dir::AbstractString, interval::Real,
                                resume::Bool = false, spinup_seconds::Real = 0.0,
                                time_origin_iso::AbstractString = "",
                                max_save_depth::Real = Inf,
+                               mantissa_bits::Integer = DEFAULT_MANTISSA_BITS,
                                compressor = nothing,
                                projection = nothing,
                                domain_lon = nothing,
@@ -270,6 +296,9 @@ function TethysOutputCallback(output_dir::AbstractString, interval::Real,
     if !resume && ispath(store)
         rm(store; recursive = true, force = true)   # a fresh run overwrites its own output
     end
+
+    (1 <= mantissa_bits <= 23) || throw(ArgumentError(
+        "mantissa_bits must be in 1:23 (23 = lossless Float32), got $(mantissa_bits)."))
 
     start = 1
     if resume
@@ -346,8 +375,8 @@ function TethysOutputCallback(output_dir::AbstractString, interval::Real,
     return TethysOutputCallback(store, output_dir, collect(String.(fields)), Ref(start),
                                  nothing, nothing, Float64(interval), Float64(spinup_seconds),
                                  String(time_origin_iso),
-                                 Float64(max_save_depth), compressor, projection,
-                                 rep_grid, cos_g, sin_g, tlons, tlats,
+                                 Float64(max_save_depth), Int(mantissa_bits), compressor,
+                                 projection, rep_grid, cos_g, sin_g, tlons, tlats,
                                  raw_ax_cached,
                                  Dict{String, Tuple{Int, Int, Int, Array{Float32, 4}}}(),
                                  Tuple{Int, Float64}[])
@@ -432,7 +461,9 @@ in that write and died in it, with the store still empty and every field still z
 
 The axes, not offsets: `ax` is the interior cell centres in `(lon, lat, depth)` from the
 model's own grid, so the dataset records where its cells are rather than leaving a reader
-to infer positions from indices.
+to infer positions from indices. The depth axis keeps Oceananigans' cell-centre order,
+ascending z: deepest first, the surface last. Readers that index levels must resolve
+"surface" and "bottom" by z, not by assuming index 1 is the surface.
 
 The store's metadata goes into the group's attributes at creation, because the
 attributes are what the save writes. Setting them on the dataset afterwards changed an
@@ -685,7 +716,13 @@ function (cb::TethysOutputCallback)(sim::Oceananigans.Simulation)
     else
         1:length(raw_ax.z)
     end
-    isempty(z_indices) && (z_indices = 1:length(raw_ax.z))
+    if isempty(z_indices)
+        z_abs = abs.(raw_ax.z)
+        error(
+            "max_save_depth = $(cb.max_save_depth) m excludes every level; the grid's " *
+            "depths span $(minimum(z_abs)) to $(maximum(z_abs)) m."
+        )
+    end
     ax = if cb.reprojection_grid !== nothing && cb.target_lons !== nothing && cb.target_lats !== nothing
         (x = cb.target_lons, y = cb.target_lats, z = raw_ax.z[z_indices])
     else
@@ -794,6 +831,26 @@ function (cb::TethysOutputCallback)(sim::Oceananigans.Simulation)
             expected_ny = length(ax.y)
             expected_nz = length(ax.z)
             old_shape = has_all_fields ? size(old_ds.variables[cb.field_names[1]].data) : (0, 0, 0, 0)
+            # A resumed store must describe the same vertical coordinate. The shape alone
+            # does not: the same nz with different [grid] depths -- or a different
+            # max_save_depth that still selects nz levels -- would pair the old
+            # coordinates with new data. The store only still exists here when the
+            # callback is resuming it (a fresh run removes it in the constructor).
+            if has_all_fields && haskey(old_ds.coords, :depth)
+                old_z = collect(Float64, old_ds.coords[:depth].data)
+                same_z = length(old_z) == expected_nz &&
+                         all(isapprox.(old_z, ax.z; atol = 1e-6, rtol = 1e-6))
+                if !same_z
+                    error(
+                        "Existing store depth coordinate ($(length(old_z)) levels, " *
+                        "$(isempty(old_z) ? "empty" : "$(first(old_z)) to $(last(old_z)) m")) " *
+                        "does not match the requested grid ($(expected_nz) levels, " *
+                        "$(first(ax.z)) to $(last(ax.z)) m). Refusing to resume: the stored " *
+                        "data would be paired with the wrong depths. Restore the original " *
+                        "[grid] depths / max_save_depth or start a fresh output directory."
+                    )
+                end
+            end
             if !has_all_fields || old_shape[1] != expected_nx || old_shape[2] != expected_ny || old_shape[3] != expected_nz
                 @warn "Existing store fields or spatial shape $(old_shape[1:3]) does not match target grid $(expected_nx)x$(expected_ny)x$(expected_nz); resetting store."
                 rm(st; recursive = true, force = true)
@@ -867,7 +924,7 @@ function (cb::TethysOutputCallback)(sim::Oceananigans.Simulation)
         zvar_first.metadata.chunks[4] : 1
     if chunk_t <= 1
         for (name, arr) in fields
-            bitround_float32!(arr, DEFAULT_MANTISSA_BITS)
+            bitround_float32!(arr, cb.mantissa_bits)
             ds.variables[name].data[:, :, :, m] = arr
         end
         cb.time_array[m] = t
@@ -905,7 +962,7 @@ function (cb::TethysOutputCallback)(sim::Oceananigans.Simulation)
                 cb.chunk_buffers[name] = (c_idx, c_start, c_end, existing_buf)
                 existing_buf
             end
-            bitround_float32!(arr, DEFAULT_MANTISSA_BITS)
+            bitround_float32!(arr, cb.mantissa_bits)
             buf[:, :, :, local_m] = arr
             if is_chunk_end
                 zvar[:, :, :, c_start:c_end] = buf
@@ -940,6 +997,7 @@ end
 """
     attach_output_callback!(sim, output_dir; fields = ("u","v","w","T"), schedule = nothing,
                             resume = false, spinup_seconds = 0.0, max_save_depth = Inf,
+                            mantissa_bits = DEFAULT_MANTISSA_BITS,
                             compressor = nothing, projection = nothing, domain_lon = nothing,
                             domain_lat = nothing, target_lons = nothing, target_lats = nothing,
                             reproject = true)
@@ -950,12 +1008,16 @@ When `projection` is supplied for a planar model and `reproject = true`, flow fi
 immersed seabed bathymetry are reprojected onto a regular geographic WGS84 `(lon, lat)` grid,
 and velocity vectors are unrotated to true geographic East and North directions.
 
-`schedule` is a `TimeInterval` in simulated seconds, and it must be given: an `Oceananigans`
-`Callback` with no schedule fires on *every* timestep, not on the simulation's output
-interval, so a 30-day adaptive run wrote 4200-odd intervals instead of the ~240 the
-`output_schedule_seconds` in the TOML asked for. `Oceananigans.Schedule` is not exported in
-this version, so the caller passes the interval it already built for the JLD2 writer and both
-writers share one cadence by construction rather than by convention.
+`schedule` is a `TimeInterval` in simulated seconds; when omitted it defaults to six hours.
+An `Oceananigans` `Callback` with no schedule at all fires on *every* timestep, not on the
+simulation's output interval, so a schedule is always attached -- a 30-day adaptive run
+otherwise wrote 4200-odd intervals instead of the ~240 the `output_schedule_seconds` in the
+TOML asked for. `Oceananigans.Schedule` is not exported in this version, so a caller that
+already built the interval for the JLD2 writer should pass it, and both writers then share
+one cadence by construction rather than by convention.
+
+`mantissa_bits` is the Float32 significand precision kept when fields are rounded before
+writing (`23` is lossless).
 """
 function attach_output_callback!(sim, output_dir::AbstractString;
                                  fields::Tuple = ("u", "v", "w", "T"),
@@ -963,6 +1025,7 @@ function attach_output_callback!(sim, output_dir::AbstractString;
                                  spinup_seconds::Real = 0.0,
                                  time_origin_iso::AbstractString = "",
                                  max_save_depth::Real = Inf,
+                                 mantissa_bits::Integer = DEFAULT_MANTISSA_BITS,
                                  compressor = nothing,
                                  projection = nothing,
                                  domain_lon = nothing,
@@ -977,6 +1040,7 @@ function attach_output_callback!(sim, output_dir::AbstractString;
                                resume = resume, spinup_seconds = spinup_seconds,
                                time_origin_iso = time_origin_iso,
                                max_save_depth = max_save_depth,
+                               mantissa_bits = mantissa_bits,
                                compressor = compressor,
                                projection = projection,
                                domain_lon = domain_lon,
@@ -1086,7 +1150,8 @@ end
         tile_west_path::AbstractString,
         tile_east_path::AbstractString;
         output_path::AbstractString,
-        blend_lon_range::Tuple{Real, Real} = (-63.5, -63.0)
+        blend_lon_range::Tuple{Real, Real} = (-63.5, -63.0),
+        mantissa_bits::Integer = DEFAULT_MANTISSA_BITS
     ) -> String
 
 Stitch two overlapping regional hydrodynamic Zarr stores into a single,
@@ -1111,6 +1176,8 @@ preserves mass conservation across the shelf mosaic.
 - `tile_east_path`: Absolute path to Eastern Scotian Shelf Zarr store.
 - `output_path`: Absolute destination path for the merged Zarr mosaic.
 - `blend_lon_range`: Longitudinal interval ``(\\lambda_1, \\lambda_2)`` in degrees East.
+- `mantissa_bits`: Float32 significand bits kept in the written mosaic (23 = lossless),
+  the same rounding the run writer applies to its own store.
 
 # Outputs
 - `output_path`: Path to the generated mosaic Zarr store.
@@ -1202,8 +1269,11 @@ function stitch_shelf_domains(
     tile_west_path::AbstractString,
     tile_east_path::AbstractString;
     output_path::AbstractString,
-    blend_lon_range::Tuple{Real, Real} = (-63.5, -63.0)
+    blend_lon_range::Tuple{Real, Real} = (-63.5, -63.0),
+    mantissa_bits::Integer = DEFAULT_MANTISSA_BITS
 )
+    (1 <= mantissa_bits <= 23) || throw(ArgumentError(
+        "mantissa_bits must be in 1:23 (23 = lossless Float32), got $(mantissa_bits)."))
     isdir(tile_west_path) || error("Western tile store not found: $(tile_west_path)")
     isdir(tile_east_path) || error("Eastern tile store not found: $(tile_east_path)")
     (abspath(output_path) != abspath(tile_west_path) &&
@@ -1255,6 +1325,8 @@ function stitch_shelf_domains(
     lon_mosaic = sort(unique(vcat(lon_west_sub, lon_overlap, lon_east_sub)))
 
     lat_mosaic = sort(unique(vcat(lat_w, lat_e)))
+    # Ascending: for the store's negative z that is deepest-first, the order every
+    # run store holds. `_axis_bracket` below requires ascending coordinates.
     z_mosaic = sort(unique(vcat(z_w, z_e)))
     valid_t_w = [t for t in t_w if isfinite(t) && t >= 0.0]
     valid_t_e = [t for t in t_e if isfinite(t) && t >= 0.0]
@@ -1346,6 +1418,7 @@ function stitch_shelf_domains(
                     end
                 end
             end
+            bitround_float32!(buf, mantissa_bits)
             out_var[:, :, :, m] = buf
         end
     end

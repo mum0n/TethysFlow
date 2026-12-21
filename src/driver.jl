@@ -39,6 +39,22 @@ function resolve_hydro_model_path(opts::HydrodynamicOptions, default_filename::S
 end
 
 """
+    run_output_dir(opts::HydrodynamicOptions) -> String
+
+The one directory a run's model results live in: the directory holding the resolved
+hydrodynamic checkpoint, which is `opts.output_dir` unless `hydro_model_file` names a
+path elsewhere.
+
+The Tethys store, the restart checkpoints, the attempt sidecar, the figures and the
+state purge all derive from this directory, so they cannot end up in two places when
+`hydro_model_file` is configured.
+"""
+function run_output_dir(opts::HydrodynamicOptions)::String
+    jld2_path, _ = resolve_hydro_model_path(opts, "hydrodynamics.jld2")
+    return dirname(jld2_path)
+end
+
+"""
     _reference_year(opts::HydrodynamicOptions) -> Int
 
 The calendar year this run stands for: the year of its own reference time.
@@ -60,13 +76,39 @@ function _reference_year(opts::HydrodynamicOptions)::Int
         "year, so the year this run stands for cannot be read from it. Write " *
         "[data] wind_time_iso as YYYY-MM-DDTHH:MM:SSZ.")
     if opts.spinup_hours > 0.0
-        try
-            dt0 = DateTime(replace(stamp, r"Z$" => ""))
-            return Dates.year(dt0 + Hour(round(Int, opts.spinup_hours)))
-        catch
+        dt0 = try
+            DateTime(replace(stamp, r"Z$" => ""))
+        catch err
+            error(
+                "The run's reference time '$(opts.wind_time_iso)' begins with a four-digit " *
+                "year but is not a valid ISO timestamp ($(sprint(showerror, err))). " *
+                "spinup_hours = $(opts.spinup_hours) shifts the year, so the full instant " *
+                "must be readable. Write [data] wind_time_iso as YYYY-MM-DDTHH:MM:SSZ."
+            )
         end
+        return Dates.year(dt0 + Hour(round(Int, opts.spinup_hours)))
     end
     return parse(Int, m.captures[1])
+end
+
+"""
+    _glorys_reference_year(opts::HydrodynamicOptions) -> Int
+
+The year GLORYS12V1 boundary data is requested for, validated against the product's
+range. The year is not clamped: a run outside the range would silently relax toward a
+different year's ocean, so it stops with the supported range in the message instead.
+"""
+function _glorys_reference_year(opts::HydrodynamicOptions)::Int
+    yr = _reference_year(opts)
+    lo = TethysClimateData.GLORYS_MIN_YEAR
+    hi = TethysClimateData.GLORYS_MAX_YEAR
+    lo <= yr <= hi || error(
+        "GLORYS12V1 boundary data covers $(lo)..$(hi), but this run resolves to $(yr) " *
+        "(from [data] wind_time_iso = \"$(opts.wind_time_iso)\" plus spinup_hours = " *
+        "$(opts.spinup_hours)). Adjust the reference time or the spin-up, or use a " *
+        "boundary source with data for that year; the year is no longer clamped."
+    )
+    return yr
 end
 
 """
@@ -213,12 +255,20 @@ end
 """
     _run_bathymetry_path(opts::HydrodynamicOptions) -> String
 
-Where this run's bathymetry artefact lives: `inputs/bathymetry_active.nc` when there is no
-store yet, otherwise whichever of the `.nc` and `.zarr` spellings is already on disk.
+Where this run's bathymetry artefact lives: `inputs/bathymetry_active_<source>.nc`
+when there is no store yet, otherwise whichever of the `.nc` and `.zarr` spellings is
+already on disk.
+
+The source is part of the name because one `bathymetry_active.nc` was reused across
+sources: a cached ETOPO grid satisfied a later request for the NW Atlantic soundings
+whenever its spacing happened to pass the check, and the run then modelled a different
+sea floor than its configuration named.
 """
 function _run_bathymetry_path(opts::HydrodynamicOptions)
-    bathy_nc = joinpath(opts.input_dir, "bathymetry_active.nc")
-    bathy_zarr = joinpath(opts.input_dir, "bathymetry_active.zarr")
+    source = _run_bathymetry_source(opts)
+    stem = "bathymetry_active_$(source)"
+    bathy_nc = joinpath(opts.input_dir, stem * ".nc")
+    bathy_zarr = joinpath(opts.input_dir, stem * ".zarr")
     return isfile(bathy_nc) ? bathy_nc : (isdir(bathy_zarr) ? bathy_zarr : bathy_nc)
 end
 
@@ -236,8 +286,8 @@ function _bathy_cache_matches(
     lon::AbstractVector,
     lat::AbstractVector,
     lon_range::Tuple{<:Real, <:Real},
-    lat_range::Tuple{<:Real, <:Real},
-    source::Symbol
+    lat_range::Tuple{<:Real, <:Real};
+    max_spacing_deg::Real = TethysBathy.NATIVE_NWA_RESOLUTION_DEG
 )::Bool
     (isempty(lon) || isempty(lat)) && return false
     tol = 0.15
@@ -245,10 +295,14 @@ function _bathy_cache_matches(
     maximum(lon) >= Float64(lon_range[2]) - tol || return false
     minimum(lat) <= Float64(lat_range[1]) + tol || return false
     maximum(lat) >= Float64(lat_range[2]) - tol || return false
-    if source in (:nwa_bathymetry, :nwa) && length(lon) >= 2 && length(lat) >= 2
+    if length(lon) >= 2 && length(lat) >= 2
         dlon = abs(Float64(lon[end]) - Float64(lon[1])) / (length(lon) - 1)
         dlat = abs(Float64(lat[end]) - Float64(lat[1])) / (length(lat) - 1)
-        (dlon <= 0.03 && dlat <= 0.03) || return false
+        # The artefact is the product's own grid, so it cannot be coarser than the
+        # finest native gridded resolution (15 arc-seconds for both ETOPO and the NW
+        # Atlantic soundings). A coarser cached grid is a different dataset than the one
+        # this configuration asked for, whatever its coverage.
+        max(dlon, dlat) <= Float64(max_spacing_deg) * (1.0 + 1e-6) || return false
     end
     return true
 end
@@ -257,7 +311,9 @@ function _run_bathymetry(; opts::HydrodynamicOptions, force::Bool = false)
     source = _run_bathymetry_source(opts)
     output_path = _run_bathymetry_path(opts)
     
-    # Fast path: reuse cached bathymetry only when it covers the configured domain and resolution.
+    # Fast path: reuse cached bathymetry only when it covers the configured domain at
+    # the source's native resolution. The path itself is keyed by source, so a cache
+    # written for another product is never even opened.
     if !force && (isfile(output_path) || isdir(output_path))
         ds = Tethys.load_dataset(output_path)
         elev_var = haskey(ds.variables, "elevation") ? "elevation" :
@@ -266,7 +322,7 @@ function _run_bathymetry(; opts::HydrodynamicOptions, force::Bool = false)
         perm = Tethys.dim_permutation(elev_ga.dims, :lon, :lat)
         lon, _ = Tethys.axis(ds, :lon)
         lat, _ = Tethys.axis(ds, :lat)
-        if _bathy_cache_matches(lon, lat, opts.domain_lon, opts.domain_lat, source)
+        if _bathy_cache_matches(lon, lat, opts.domain_lon, opts.domain_lat)
             raw = Array{Float64}(elev_ga.data)
             elevation = ndims(raw) == 1 ? reshape(raw, :, 1) : permutedims(raw, perm)
             return (source = source, output_path = output_path, elevation = elevation,
@@ -297,6 +353,21 @@ end
 # ─────────────────────────────────────────────────────────────────────────────
 
 """
+    _coastline_cache_path(opts::HydrodynamicOptions) -> String
+
+Where this run's coastline artefact lives: `inputs/coastline_<resolution>.parquet`.
+
+The resolution is part of the name because one `coastline.parquet` was reused across
+requests: a cached 110m outline satisfied a later 10m request, and the model masked
+against a coastline far coarser than its configuration named.
+"""
+function _coastline_cache_path(opts::HydrodynamicOptions)
+    src = lowercase(strip(String(opts.coastline_source)))
+    key = replace(replace(src, "natural_earth_" => ""), r"[^\w.-]" => "_")
+    return joinpath(opts.input_dir, "coastline_$(key).parquet")
+end
+
+"""
     run_segment_data(; opts::HydrodynamicOptions) -> NamedTuple
 
 Fetch real-world bathymetry and surface winds from NOAA ERDDAP or generate synthetic
@@ -310,7 +381,7 @@ analogs matching the model bounding box. Computes kinematic wind stress componen
 """
 function run_segment_data(; opts::HydrodynamicOptions = HydrodynamicOptions())
     println("\n=================================================================")
-    println(" [Segment 1/8] Environmental Data Ingestion & Drag Processing")
+    println(" [Segment 1/4] Environmental Data Ingestion & Drag Processing")
     println("=================================================================")
     mkpath(opts.input_dir)
 
@@ -319,8 +390,9 @@ function run_segment_data(; opts::HydrodynamicOptions = HydrodynamicOptions())
     # repository copy would let two runs mask against different land.
     # `.parquet`, not `.dat`: the data layer's `load_coastline` reads GeoParquet and
     # rejects any other suffix. The `.dat` name it used to carry was Parquet bytes under a
-    # mislabel, which let the fetch succeed and the later read fail.
-    coastline_file = joinpath(opts.input_dir, "coastline.parquet")
+    # mislabel, which let the fetch succeed and the later read fail. The resolution is in
+    # the name so a coarse cached outline cannot satisfy a finer request.
+    coastline_file = _coastline_cache_path(opts)
     coast_valid = if isfile(coastline_file)
         try
             polys_chk = Tethys.load_coastline_polygons(coastline_file)
@@ -349,8 +421,6 @@ function run_segment_data(; opts::HydrodynamicOptions = HydrodynamicOptions())
                             backend = :geoparquet, overwrite = true)
     end
 
-    bathy_nc   = joinpath(opts.input_dir, "bathymetry_active.nc")
-    bathy_zarr = joinpath(opts.input_dir, "bathymetry_active.zarr")
     wind_nc    = joinpath(opts.input_dir, "wind_active.nc")
     wind_zarr  = joinpath(opts.input_dir, "wind_active.zarr")
 
@@ -467,25 +537,27 @@ end
 """
     run_segment_grid(; opts::HydrodynamicOptions) -> NamedTuple
 
-Construct the base spherical `LatitudeLongitudeGrid` and wrap it with an
+Construct the base grid for this run's projection -- a `LatitudeLongitudeGrid` when it is
+geographic, a `RectilinearGrid` in projected metres otherwise -- and wrap it with an
 `ImmersedBoundaryGrid` using 2D bilinear interpolation from bathymetry data.
 
 # Inputs
 - `opts::HydrodynamicOptions`: Workflow options.
 
 # Outputs
-- `NamedTuple`: `(base_grid, immersed_grid)`
+- `NamedTuple`: `(base_grid, immersed_grid, projection)` -- the unwrapped grid, its
+  immersed-boundary wrapper, and the projection both were built in.
 
 The bathymetry is requested through `_run_bathymetry_source`/`_run_bathymetry_path`, so this
 segment resolves the same source, over the same domain, to the same artefact as segment 1.
 """
 function run_segment_grid(; opts::HydrodynamicOptions = HydrodynamicOptions())
     println("\n=================================================================")
-    println(" [Segment 2/8] Spherical Grid & Immersed Boundary Construction")
+    println(" [Segment 2/4] Grid & Immersed Boundary Construction")
     println("=================================================================")
 
     arch_label = opts.use_gpu ? "GPU (CUDA)" : "CPU"
-    println("Building base spherical grid on $(arch_label): $(opts.grid_size) cells...")
+    println("Building base grid on $(arch_label): $(opts.grid_size) cells...")
 
     z_faces = if !isempty(opts.vertical_depths)
         # `[grid] depths` is written positive-downward from the surface (0, 10, 20, ...);
@@ -632,12 +704,12 @@ It has to be larger: the model needs the water just *outside* its own edges, and
 to the study domain would put the interpolation's edge exactly on the sponge.
 """
 function fetch_boundary_tracers(source::Symbol, opts)
-    glorys_yr = clamp(_reference_year(opts), 1993, 2020)
+    yr = source === :glorys12v1 ? _glorys_reference_year(opts) : _reference_year(opts)
     return TethysClimateData.fetch_boundary_hydrography(source;
         lon_range = opts.embedding_lon, lat_range = opts.embedding_lat,
         input_dir = opts.input_dir,
         month = opts.hydrography_month,
-        year = glorys_yr,
+        year = yr,
         with_velocities = true)
 end
 
@@ -684,7 +756,8 @@ end
 
 function boundary_velocity_source_path(opts::HydrodynamicOptions)
     lon, lat = opts.embedding_lon, opts.embedding_lat
-    yr = clamp(_reference_year(opts), 1993, 2020)
+    yr = opts.ocean_boundary_source === :glorys12v1 ?
+        _glorys_reference_year(opts) : _reference_year(opts)
     src = opts.ocean_boundary_source === :glorys12v1 ? "glorys" :
           string(opts.ocean_boundary_source)
     stem = "boundary_$(src)_$(yr)_$(lon[1])_$(lon[2])_$(lat[1])_$(lat[2])_uv"
@@ -747,7 +820,7 @@ function run_segment_model(;
     end
 
     println("\n=================================================================")
-    println(" [Segment 3/8] Hydrodynamic Model & Tidal Forcing Setup")
+    println(" [Segment 3/4] Hydrodynamic Model & Tidal Forcing Setup")
     println("=================================================================")
 
     # Astronomical tides, read from the global TPXO9 solution rather than imposed as a uniform
@@ -1112,7 +1185,9 @@ function run_segment_model(;
             t0_dt = DateTime(replace(strip(opts.wind_time_iso), r"Z$" => ""))
             t_win = 15.0 * 86400.0
             t_lo = -t_win
-            t_hi = Float64(opts.sim_duration) + t_win
+            # The store's clock includes the spin-up, so the last observation window is
+            # anchored on the end of the whole run, not on sim_duration alone.
+            t_hi = Float64(opts.spinup_hours) * 3600.0 + Float64(opts.sim_duration) + t_win
             resolve_obs_path(p) = begin
                 ps = strip(String(p))
                 isempty(ps) && return ""
@@ -1185,8 +1260,8 @@ function run_segment_model(;
                     time_sigma_seconds = 7.0 * 86400.0,
                     projection = proj,
                     clamp_to_bottom = false,
-                    vmin = 0.0,
-                    vmax = 45.0,
+                    vmin = opts.obs_qc_vmin,
+                    vmax = opts.obs_qc_vmax,
                 )
                 if !isnothing(res_S)
                     push!(f_pairs, :S => res_S.forcing)
@@ -1344,9 +1419,8 @@ function run_segment_model(;
                 set!(model, O2 = woa.O2)
             end
 
-            # Sanitize NaN/Inf in WOA23 boundary tracers before integration.
-            nan_count = _sanitize_tracers!(model)
-            nan_count > 0 && @warn "Replaced $nan_count non-finite WOA23 tracer values (T→12°C, S→35 PSU)."
+            # A non-finite WOA23 tracer is a source-data error, not something to patch.
+            _assert_finite_tracers!(model)
         else
             error(
                 "hydrography_source = \"woa23\" but WOA23 files are missing from " *
@@ -1374,12 +1448,9 @@ function run_segment_model(;
             end
             set!(model, u = 0.0, v = 0.0)
 
-            # Sanitize NaN/Inf in boundary tracers before they corrupt the integration.
-            # Real-world climatology files (WOA23, GLORYS12V1, Copernicus) commonly carry
-            # NaN near land cells and at domain edges; if left in the tracer fields they
-            # propagate through advection and eventually trigger the divergence watchdog.
-            nan_count = _sanitize_tracers!(model)
-            nan_count > 0 && @warn "Replaced $nan_count non-finite boundary tracer values (T→12°C, S→35 PSU)."
+            # Non-finite boundary tracers are a source-data error: mask them where they
+            # are read, rather than substituting a plausible ocean here.
+            _assert_finite_tracers!(model)
         else
             copernicus_file = joinpath(opts.input_dir, "copernicus_ts.nc")
             start_yr = _reference_year(opts)
@@ -1412,9 +1483,8 @@ function run_segment_model(;
                 set!(model, T = cop.T, S = cop.S)
                 set!(model, u = 0.0, v = 0.0)
 
-                # Sanitize NaN/Inf in Copernicus boundary tracers before integration.
-                nan_count = _sanitize_tracers!(model)
-                nan_count > 0 && @warn "Replaced $nan_count non-finite Copernicus tracer values (T→12°C, S→35 PSU)."
+                # Non-finite Copernicus tracers are a source-data error.
+                _assert_finite_tracers!(model)
             catch err
                 error(
                     "hydrography_source = \"$(hydro_src)\" requires Copernicus Marine download " *
@@ -1437,10 +1507,8 @@ function run_segment_model(;
         )
     end
 
-    # Final safety net: catch any non-finite tracer values that slipped through
-    # the per-source NaN guards, before they corrupt the time integration.
-    nan_count = _sanitize_tracers!(model)
-    nan_count > 0 && @warn "Final NaN guard: replaced $nan_count non-finite tracer values (T→12°C, S→35 PSU)."
+    # Final check: every tracer must be finite before time integration starts.
+    _assert_finite_tracers!(model)
 
     # Calculate Simpson-Hunter tidal mixing front parameters
     chi_bank  = simpson_hunter_parameter(40.0, 1.1)  # Shallow bank (mixed)
@@ -1459,7 +1527,7 @@ function run_segment_model(;
 end
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Segment 5: Hydrodynamic Simulation Execution
+# Segment 4: Hydrodynamic Simulation Execution
 # ─────────────────────────────────────────────────────────────────────────────
 
 """
@@ -1487,7 +1555,8 @@ function run_segment_simulation(;
     # only the Oceananigans restart checkpoint (state, not a deliverable).
     spinup_sec = opts.spinup_hours * 3600.0
     total_sim_duration = opts.sim_duration + spinup_sec
-    store_path = output_zarr_path(dirname(jld2_path))
+    run_dir = run_output_dir(opts)
+    store_path = output_zarr_path(run_dir)
 
     # Inspect the store's own record: how far it has run and how many slices it holds. This
     # replaced inspecting a JLD2 timeseries archive, which is no longer written.
@@ -1501,7 +1570,7 @@ function run_segment_simulation(;
     # If track-only: require an existing store with snapshots to track through
     if opts.track_only
         println("\n=================================================================")
-        println(" [Segment 5/8] Hydrodynamic Simulation Time Stepping")
+        println(" [Segment 4/4] Hydrodynamic Simulation Time Stepping")
         println("=================================================================")
         if file_info.exists && file_info.n_timesteps > 0
             println("Using existing Tethys store from: $(store_path)")
@@ -1516,7 +1585,7 @@ function run_segment_simulation(;
     can_reuse = opts.reuse_hydro && file_info.exists && file_info.n_timesteps > 0
     if can_reuse
         println("\n=================================================================")
-        println(" [Segment 5/8] Hydrodynamic Simulation Time Stepping")
+        println(" [Segment 4/4] Hydrodynamic Simulation Time Stepping")
         println("=================================================================")
         if file_info.is_complete
             println("Reusing completed Tethys store from: $(store_path)")
@@ -1536,18 +1605,20 @@ function run_segment_simulation(;
 
 
     println("\n=================================================================")
-    println(" [Segment 5/8] Hydrodynamic Simulation Time Stepping")
+    println(" [Segment 4/4] Hydrodynamic Simulation Time Stepping")
     println("=================================================================")
-    mkpath(opts.output_dir)
+    mkpath(run_dir)
 
     # Existing output: resume, extend, or discard.
     #
-    # `sim_duration` is the END TIME measured from t = 0, not the length of the work still to
-    # do. That single decision makes extending a run require nothing but editing the number:
-    # the inputs are already cached under this run's input directory and are not
-    # re-downloaded, the model state is picked up from wherever it stopped, and raising
-    # `sim_duration` runs the extra time. Resuming an interrupted run and extending a finished
-    # one are therefore the same operation, and neither needs a separate flag.
+    # `sim_duration` is the length of the ARCHIVED run after the spin-up, not the end time
+    # measured from t = 0: the model first integrates `spinup_hours` (warm-up, not
+    # archived), then `sim_duration` more, so the stop time is `spinup_hours * 3600 +
+    # sim_duration`. Extending a run is still just editing that number: the inputs are
+    # already cached under this run's input directory and are not re-downloaded, the model
+    # state is picked up from wherever it stopped, and raising `sim_duration` runs the
+    # extra time. Resuming an interrupted run and extending a finished one are therefore
+    # the same operation, and neither needs a separate flag.
     #
     # Two conditions must not loop, and they are different:
     #
@@ -1562,15 +1633,20 @@ function run_segment_simulation(;
     # time past the recorded value, so the match simply stops happening; the next extension
     # overwrites it. That is why a plain "last attempted time" is sufficient state -- the
     # archive itself is the record of whether progress was made.
-    out_dir_target = dirname(jld2_path)
+    out_dir_target = run_dir
     attempt_path = string(jld2_path, ".attempt")
+
+    # Checkpoint storage directory: the configured one when given, else beside the store.
+    # One expression, used by the discard below and by the checkpointer, so a purge can
+    # never miss the checkpoints the run actually resumes from.
+    cp_dir_target = isempty(opts.checkpoint_dir) ?
+        joinpath(out_dir_target, "checkpoints") : opts.checkpoint_dir
 
     discard_run!(reason) = begin
         println(reason)
         println("  Discarding the Tethys store and its checkpoints; starting from t = 0.")
         ispath(store_path) && rm(store_path; recursive = true, force = true)
-        cpdir = joinpath(out_dir_target, "checkpoints")
-        isdir(cpdir) && for f in readdir(cpdir; join = true)
+        isdir(cp_dir_target) && for f in readdir(cp_dir_target; join = true)
             endswith(f, ".jld2") && rm(f; force = true)
         end
         isfile(attempt_path) && rm(attempt_path; force = true)
@@ -1607,20 +1683,22 @@ function run_segment_simulation(;
         println("Found interrupted simulation on the store at: $(store_path)")
         println("  (progress: $(round(file_info.last_time / 3600.0, digits=2)) of " *
                 "$(round(total_sim_duration / 3600.0, digits=2)) hours)")
-        file_info.last_time >= total_sim_duration &&
-            println("  Resuming to the configured end time $(round(total_sim_duration / 3600.0, digits=2)) h " *
-                    "-- raise sim_duration to extend this run further.")
         println("Resuming simulation from latest checkpoint...")
         resume = true
     elseif file_info.exists && !file_info.is_complete
         println("Found incomplete simulation on $(store_path), but auto-restart is disabled.")
         println("Starting fresh simulation from t = 0...")
-    elseif file_info.exists && file_info.is_complete && opts.auto_restart
+    elseif file_info.exists && file_info.is_complete
         println("Existing run already reached $(round(file_info.last_time / 3600.0, digits=2)) h, " *
                 "which is at or beyond the configured end time " *
                 "$(round(total_sim_duration / 3600.0, digits=2)) h.")
-        println("Raise sim_duration in the TOML to extend this run; nothing to do at the " *
-                "current length.")
+        if opts.auto_restart
+            println("Raise sim_duration in the TOML to extend this run; nothing to do at the " *
+                    "current length.")
+        else
+            println("auto_restart is false, so the completed store is left untouched rather " *
+                    "than deleted and recomputed. Pass --overwrite to discard it and run again.")
+        end
         # Exit early so already-written intervals are not recomputed or overwritten.
         return (simulation = nothing, output_path = store_path, checkpoint_path = jld2_path)
     end
@@ -1632,12 +1710,7 @@ function run_segment_simulation(;
         write(attempt_path, string(file_info.last_time))
     end
 
-    out_dir_target = dirname(jld2_path)
     mkpath(out_dir_target)
-
-    # Checkpoint storage directory
-    cp_dir_target = isempty(opts.checkpoint_dir) ?
-        joinpath(out_dir_target, "checkpoints") : opts.checkpoint_dir
 
     # Where this invocation writes: the Tethys store beside this run's outputs. A resume
     # appends to it (the writer keeps the interval already written); a fresh run replaces it.
@@ -1646,7 +1719,8 @@ function run_segment_simulation(;
 
     # Initial time step: start at 10% of the configured sim_dt to allow the
     # CFL wizard to safely ramp up from rest without violating barotropic CFL.
-    init_Δt  = Float64(opts.sim_dt) * 0.10
+    # Never start below the configured floor: 10% of sim_dt can be smaller than min_dt.
+    init_Δt  = max(Float64(opts.min_dt_seconds), Float64(opts.sim_dt) * 0.10)
     max_Δt   = Float64(opts.max_dt)
 
     println("Setting up simulation (target_duration=$(opts.sim_duration)s, spinup=$(spinup_sec)s, total_stop_time=$(total_sim_duration)s, Δt₀=$(init_Δt)s, max_Δt=$(max_Δt)s, min_Δt=$(opts.min_dt_seconds)s)...")
@@ -1722,7 +1796,7 @@ function run_segment_simulation(;
                         s_zarr = Float64.(ds.variables["S"].data[:, :, :, k_slices])
                         Oceananigans.set!(target_model; S = s_zarr)
                     end
-                    _sanitize_tracers!(target_model)
+                    _assert_finite_tracers!(target_model)
                     if haskey(ds.variables, "u")
                         u_zarr = Float64.(ds.variables["u"].data[:, :, :, k_slices])
                         replace!(x -> isfinite(x) ? x : 0.0, u_zarr)
@@ -1793,6 +1867,7 @@ function run_segment_simulation(;
         checkpoint_keep = opts.checkpoint_keep,
         pickup = pickup_target,
         divergence_velocity_limit = opts.divergence_velocity_limit,
+        max_current_speed = opts.max_current_speed,
         target_wave_cfl = opts.target_wave_cfl,
         projection = projection
     )
@@ -1868,14 +1943,13 @@ end
 """
     run_segment_viz(; opts::HydrodynamicOptions = HydrodynamicOptions()) -> NamedTuple
 
-The ocean half's own figures, drawn from the flow solution the store holds.
+The ocean model's own figures, drawn from the flow solution the store holds.
 
 This is a segment in its own right, and it needs none of the others: it reads the
 output store, so it can be run against a run that finished hours ago, or one that was
 interrupted and resumed. The figures are the ocean's -- the flow field, the tracers,
-the stratification, the diffusion, the dashboard -- and the larval half's own figures
-(its trajectories, its connectivity) are the larval package's, produced by its own
-`--viz`.
+the stratification, the diffusion, the dashboard. Larval trajectories and connectivity
+are `TethysDrift`'s, drawn by its own `--viz`.
 
 The bathymetry and the coastline are the run's own, resolved the way the grid resolved
 them, so a figure masks against the same land the model ran on rather than against a
@@ -1892,13 +1966,14 @@ function run_segment_viz(; opts::HydrodynamicOptions = HydrodynamicOptions())
     println(" [Segment V] Visualisation: the ocean's figures from the stored flow field")
     println("=================================================================")
 
-    store = output_zarr_path(opts.output_dir)
+    run_dir = run_output_dir(opts)
+    store = output_zarr_path(run_dir)
     if !isdir(store) || !isfile(joinpath(store, ".zgroup"))
         error("No flow solution to draw: $(store) holds no store. " *
               "Run the simulation first, or point --output-dir at a run that has one.")
     end
 
-    out_dir = joinpath(opts.output_dir, "outputs")
+    out_dir = joinpath(run_dir, "outputs")
     mkpath(out_dir)
 
     # The run's own bathymetry and coastline: the same land the model ran on.
@@ -1908,7 +1983,7 @@ function run_segment_viz(; opts::HydrodynamicOptions = HydrodynamicOptions())
         @warn "Could not read the run's bathymetry; the figures are drawn without it: $(err)"
         nothing
     end
-    coastline_rings = let path = joinpath(opts.input_dir, "coastline.parquet")
+    coastline_rings = let path = _coastline_cache_path(opts)
         isfile(path) ? Tethys.load_coastline_polygons(path) : nothing
     end
     if isnothing(coastline_rings)
@@ -2004,11 +2079,11 @@ function render_hydrodynamic_animation_if_requested(
     # Read here rather than defaulting to the bundled regional rings: a figure that masks
     # against a different land than the model ran on silently draws land in the water.
     # Absent file means no rings, and the caller falls back to the region's rings.
-    coastline_rings = let path = joinpath(opts.input_dir, "coastline.parquet")
+    coastline_rings = let path = _coastline_cache_path(opts)
         isfile(path) ? Tethys.load_coastline_polygons(path) : nothing
     end
     anim_fmt = lowercase(opts.anim_format) == "gif" ? "gif" : "mp4"
-    anim_out_dir = joinpath(opts.output_dir, "outputs")
+    anim_out_dir = joinpath(dirname(String(hydro_source)), "outputs")
     anim_file_path = if !isempty(strip(opts.anim_output_path))
         opts.anim_output_path
     elseif opts.anim_variable == :dashboard
@@ -2079,8 +2154,8 @@ end
 Execute the complete end-to-end regional modeling, hydrodynamic simulation,
 snow crab larval tracking, metric extraction, and visualization workflow.
 
-The ocean half runs Steps 1-5 and, with `--hydro-only`, stops at the handover. Reaching
-Step 6 onwards is the larval half's job: `run_segment_tracking`, `run_segment_metrics` and
+The ocean half runs Steps 1-4 and, with `--hydro-only`, stops at the handover. The steps
+after it belong to the larval half: `run_segment_tracking`, `run_segment_metrics` and
 `run_segment_visualize` are stubs that say so, so a call that continues past the handover
 fails with that message rather than silently running one entry point's two halves' work.
 The pipeline is two commands with the handover file between them
@@ -2121,7 +2196,7 @@ function run_production_pipeline(; opts::HydrodynamicOptions = HydrodynamicOptio
             projection = grid_res.projection
         )
     else
-        println("[Pipeline Notice] --track-only active: Skipping hydrodynamic simulation (Segments 3-5).")
+        println("[Pipeline Notice] --track-only active: Skipping hydrodynamic simulation (Segments 3-4).")
     end
 
     # If --hydro-only is active, exit early after saving hydrodynamic solution
@@ -2129,7 +2204,7 @@ function run_production_pipeline(; opts::HydrodynamicOptions = HydrodynamicOptio
         t_elapsed = round(time() - t_start, digits = 2)
         println("\n=================================================================")
         println(" Hydrodynamics-only execution complete in $(t_elapsed) s (--hydro-only specified).")
-        resolved_store = isnothing(sim_res) ? output_zarr_path(opts.output_dir) : sim_res.output_path
+        resolved_store = isnothing(sim_res) ? output_zarr_path(run_output_dir(opts)) : sim_res.output_path
         println(" Flow solution saved to: $(resolved_store)")
         println(" Skipping larval particle tracking and metrics.")
 
@@ -2167,7 +2242,7 @@ function run_production_pipeline(; opts::HydrodynamicOptions = HydrodynamicOptio
     t_elapsed = round(time() - t_start, digits = 2)
     println("\n=================================================================")
     println(" Complete Workflow Pipeline Successfully Finished in $(t_elapsed) s")
-    println(" Outputs written to: $(opts.output_dir)/")
+    println(" Outputs written to: $(run_output_dir(opts))/")
     if !isnothing(sim_res)
         println(" Ocean output (Tethys store): $(sim_res.output_path)")
     end
@@ -2191,7 +2266,7 @@ end
 """
     run_segment_tracking(args...; kwargs...)
 
-Owned by the LARVAL half (`TethysDrift`). Run it from `TethysDriftRun.jl`
+Owned by `TethysDrift`. Run it from `TethysDriftRun.jl`
 against the store this package writes. `TethysFlow` ends at the handover; calling this
 here would be one entry point doing two halves' work.
 """
@@ -2202,7 +2277,7 @@ run_segment_tracking(args...; kwargs...) = error(
 """
     run_segment_metrics(args...; kwargs...)
 
-Owned by the LARVAL half (`TethysDrift`). See `run_segment_tracking`.
+Owned by `TethysDrift`. See `run_segment_tracking`.
 """
 run_segment_metrics(args...; kwargs...) = error(
     "`run_segment_metrics` is owned by TethysDrift, not by this package: run it " *
@@ -2211,36 +2286,31 @@ run_segment_metrics(args...; kwargs...) = error(
 """
     run_segment_visualize(args...; kwargs...)
 
-Owned by the LARVAL half (`TethysDrift`). See `run_segment_tracking`.
+The larval figures segment, owned by `TethysDrift`. See `run_segment_tracking`. The
+ocean model's own figures are `run_segment_viz`, implemented in this package.
 """
 run_segment_visualize(args...; kwargs...) = error(
-    "`run_segment_visualize` is owned by TethysDrift, not by this package: run it " *
-    "from `TethysDriftRun.jl` against the store this one wrote.")
+    "`run_segment_visualize` draws the larval figures and is owned by TethysDrift, not " *
+    "by this package: run it from `TethysDriftRun.jl` against the store this one wrote. " *
+    "The ocean's own figures are `run_segment_viz`.")
 
 """
-    _sanitize_tracers!(model) -> Int
+    _assert_finite_tracers!(model) -> Nothing
 
-GPU-safe NaN/Inf sanitizer for temperature and salinity tracer fields. Copies each field
-to CPU (GPU arrays disallow scalar indexing via `findall`), replaces non-finite values
-with reference values (T→12°C, S→35 PSU), copies back to device, and returns the count
-of replaced values.
+GPU-safe check that temperature and salinity are finite. Each field is copied to CPU
+(GPU arrays disallow scalar indexing via `findall`). A non-finite tracer raises with the
+count and the first offending index rather than being replaced by a plausible constant:
+it means the source field or the restart file is wrong, and a substituted value would
+hide that.
 """
-function _sanitize_tracers!(model)
-    nan_count = 0
+function _assert_finite_tracers!(model)
     for tr in (:T, :S)
         hasproperty(model.tracers, tr) || continue
-        field = model.tracers[tr]
-        int_view = interior(field)
-        int_cpu = Array(int_view)
+        int_cpu = Array(interior(model.tracers[tr]))
         bad = findall(x -> !isfinite(x), int_cpu)
         isempty(bad) && continue
-        ref = tr === :T ? 12.0 : 35.0
-        for idx in bad
-            int_cpu[idx] = Float64(ref)
-            nan_count += 1
-        end
-        copyto!(int_view, int_cpu)
+        error("Non-finite $(tr) in $(length(bad)) cell(s), first at $(Tuple(bad[1])). " *
+              "Fix the source field or restart file; values are not substituted.")
     end
-    nan_count > 0 && Oceananigans.BoundaryConditions.fill_halo_regions!(model.tracers)
-    return nan_count
+    return nothing
 end

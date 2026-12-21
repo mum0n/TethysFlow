@@ -55,7 +55,7 @@ using TethysFlow: configuration_to_options,
     options_to_configuration, save_configuration, resolve_config_name, load_configuration,
     run_segment_data, run_segment_grid, run_segment_model,
     run_segment_simulation, run_segment_viz, HydrodynamicOptions,
-    output_zarr_path
+    output_zarr_path, run_output_dir, resolve_hydro_model_path
 using Tethys
 using TOML
 
@@ -73,7 +73,7 @@ function display_help(io::IO = stdout)
 
     Segments, run in this order (each one runs the ones before it):
       --data      Fetch the coastline, the bathymetry and the surface winds the config names.
-      --grid      Build the spherical grid and the immersed-boundary wrapper.
+      --grid      Build the model grid and the immersed-boundary wrapper.
       --model     Configure the hydrostatic free-surface model on that grid.
       --sim       Integrate the primitive equations and write the flow solution.
 
@@ -82,11 +82,10 @@ function display_help(io::IO = stdout)
       --segment=STAGE   Run a specific segment (data, grid, model, sim, viz, all).
 
     From a run that has already finished:
-      --viz             Draw this half's figures from the stored flow solution. It reads
-                        the output store and needs nothing else, so it runs against a run
-                        that finished hours ago. The larval half's own figures -- the
-                        trajectories, the connectivity -- are the larval package's, drawn
-                        by its own --viz.
+      --viz             Draw the ocean model's figures from the stored flow solution. It
+                        reads the output store and needs nothing else, so it runs against a
+                        run that finished hours ago. Larval trajectories and connectivity
+                        are TethysDrift's figures, drawn by its own --viz.
 
     Configuration:
       --config=FILE      A path, or a name resolved against configs/.
@@ -161,6 +160,9 @@ function parse_args(args::Vector{String})
             i += 1
         elseif a == "--config"
             i < length(args) || error("Missing value for --config")
+            startswith(args[i + 1], "-") && error(
+                "Missing value for --config: the next argument is the flag $(args[i + 1]). " *
+                "Pass --config=FILE or --config FILE.")
             out["config"] = args[i + 1]
             i += 2
         elseif startswith(a, "--config=")
@@ -190,7 +192,7 @@ end
 """
     resolve_config_file(flag::AbstractString) -> String
 
-Which configuration this run uses, as a *path*. An empty flag is this half's own
+Which configuration this run uses, as a *path*. An empty flag is this package's own
 `configs/default.toml`; anything else is resolved through `resolve_config_path`. This returns a
 path -- `load_configuration` opens the file -- so unlike the package's `resolve_config_name`
 (which returns a stem for checkpoint prefixes) it never reduces a config to just its name.
@@ -260,11 +262,16 @@ caller must not run.
 Two kinds of state live in this run's output directory, and the two flags mean different
 things because of it:
 
-  * the MODEL RESULTS -- the flow solution store and the checkpoints it resumes from.
-    `--overwrite` clears these and keeps the rest.
+  * the MODEL RESULTS -- the flow solution store, the restart checkpoint and the
+    checkpoints it resumes from. `--overwrite` clears these and keeps the rest.
   * the DOWNLOADED STORE -- this run's `inputs/`: the bathymetry, the coastline, the
     winds, the vertical grid. `--blank_state` clears these as well, so the next run
     fetches them again.
+
+The model results are located the same way the simulation locates them: the run
+directory is the directory of the resolved hydrodynamic checkpoint, and the checkpoint
+directory is `[storage] checkpoint_dir` when configured. Clearing only `output_dir`
+would miss both when either key points elsewhere.
 
 The shared Tethys store under the lakehouse is never touched: it holds datasets several
 runs depend on, and this run's own directory is the only thing a purge may reach into.
@@ -280,12 +287,17 @@ run is being driven from a script.
 """
 function clear_run_state(opts::HydrodynamicOptions; blank_state::Bool = false,
                         input::IO = stdin, confirmed::Bool = true)
-    out_dir = opts.output_dir
-    results = [output_zarr_path(out_dir)]
-    result_globs = [joinpath(out_dir, "checkpoints", "*.jld2"),
-                    joinpath(out_dir, "*.attempt")]
+    # One canonical location for the model results -- the run directory the simulation
+    # uses -- with the checkpoint directory and restart file derived from the same keys.
+    run_dir = run_output_dir(opts)
+    cp_dir = isempty(opts.checkpoint_dir) ? joinpath(run_dir, "checkpoints") :
+             opts.checkpoint_dir
+    jld2_path, _ = resolve_hydro_model_path(opts, "hydrodynamics.jld2")
+    results = [output_zarr_path(run_dir), jld2_path]
+    result_globs = [joinpath(cp_dir, "*.jld2"),
+                    joinpath(run_dir, "*.attempt")]
     inputs = [opts.input_dir]
-    return Tethys.purge_run_state(out_dir; results, result_globs, inputs,
+    return Tethys.purge_run_state(run_dir; results, result_globs, inputs,
                                    blank_state = blank_state, input = input,
                                    confirmed = confirmed)
 end

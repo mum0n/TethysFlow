@@ -190,106 +190,91 @@ function resolve_config_name(config_file::AbstractString = "")::String
 end
 
 """
+    _DEFAULT_EXTRA_SECTIONS
+
+Configuration sections the runtime code reads but the shipped `configs/default.toml`
+does not carry. They are merged into [`get_default_configuration`](@ref) so a default
+dictionary still round-trips through `configuration_to_options` /
+`options_to_configuration` with every section present. Values already in the TOML win.
+"""
+const _DEFAULT_EXTRA_SECTIONS = Dict{String, Any}(
+    "visualization" => Dict{String, Any}(
+        "animate_hydro" => false,
+        "anim_variable" => "dashboard",
+        "anim_fps" => 10,
+        "anim_format" => "mp4",
+        "anim_depth" => -2.5,
+        "anim_output_path" => ""
+    ),
+    "biology" => Dict{String, Any}(
+        "n_particles" => 100,
+        "track_duration_days" => 5.0,
+        "track_dt_seconds" => 300.0,
+        "min_seabed_depth" => 100.0,
+        "diffusivity_h" => 10.0,
+        "diffusivity_v" => 1e-4,
+        "release_depth_mode" => "bottom",
+        "bottom_release_offset" => [0.5, 3.0],
+        "enable_initial_ascent" => true,
+        "ascent_speed" => 0.010,
+        "ascent_target_depth" => -10.0,
+        "settlement_stochastic" => true,
+        "cv_molt" => 0.25,
+        "cv_mortality" => 0.25,
+        "cv_settlement" => 0.25
+    ),
+    "dvm" => Dict{String, Any}(
+        "enable_dvm" => true
+    ),
+    "molting_and_settlement" => Dict{String, Any}(
+        "enable_molting" => true
+    ),
+    "tessellation" => Dict{String, Any}(
+        "enable_voronoi" => false,
+        "n_units" => 5000,
+        "prob_core" => 0.8,
+        "prob_shallow" => 0.1,
+        "prob_deep" => 0.1,
+        "min_res_core_km" => 1.5,
+        "min_res_shallow_km" => 5.0,
+        "min_res_deep_km" => 10.0,
+        "core_depth_min" => 50.0,
+        "core_depth_max" => 350.0,
+        "shallow_depth_min" => 0.0,
+        "shallow_depth_max" => 50.0,
+        "deep_depth_min" => 350.0,
+        "deep_depth_max" => 6000.0,
+        "slope_weighting" => true,
+        "slope_factor" => 15.0
+    )
+)
+
+"""
     get_default_configuration() -> Dict{String, Any}
 
-Return a nested dictionary populated with default parameters across all
-configuration sections.
+Return the shipped `configs/default.toml` as a nested dictionary, with the sections
+only the runtime code needs (see [`_DEFAULT_EXTRA_SECTIONS`](@ref)) filled in where the
+file omits them.
+
+The shipped TOML is the single source of the default values, so this function and the
+documented configuration cannot disagree about a key's value or spelling; a second
+hand-maintained copy is exactly how the two drifted apart before.
 """
 function get_default_configuration()::Dict{String, Any}
-    return Dict{String, Any}(
-        "domain" => Dict{String, Any}(
-            "lon_min" => -71.0,
-            "lon_max" => -53.0,
-            "lat_min" => 40.0,
-            "lat_max" => 48.5,
-            "z_min" => -3500.0,
-            "z_max" => 0.0,
-            "buffer_km" => 100.0
-        ),
-        "grid" => Dict{String, Any}(
-            "nx" => 50,
-            "ny" => 50,
-            "nz" => 10,
-            "vertical_stretching_mode" => "oceananigans",
-            "vertical_grid_file" => ""
-        ),
-        "data" => Dict{String, Any}(
-            "bathy_source" => "etopo2022",
-            "coastline_source" => "natural_earth_10m",
-            "wind_source" => "open_meteo",
-            "hydrography_source" => "synthetic",
-            "wind_time_iso" => "2020-06-01T00:00:00Z"
-        ),
-        "bathymetry" => Dict{String, Any}(
-            "inshore_depth" => 20.0,
-            "shelf_slope" => 180.0
-        ),
-        "boundaries" => Dict{String, Any}(
-            "method" => "relaxation",
-            "ocean_boundary_source" => "glorys12v1",
-            "obc_type" => "flather_chapman",
-            "sponge_timescale" => 3600.0,
-            "u_inflow" => -0.15,
-            "v_inflow" => 0.05
-        ),
-        "atmosphere" => Dict{String, Any}(
-            "source" => "era5",
-            "bulk_heat_flux" => true
-        ),
-        "tides" => Dict{String, Any}(
-            "enable_tides" => true,
-            "constituents" => ["M2"],
-            "tidal_u_amp" => 0.25,
-            "tidal_v_amp" => 0.12
-        ),
-        "hydrodynamics" => Dict{String, Any}(
-            "sim_duration_hours" => 12.0,
-            "sim_dt_seconds" => 120.0,
-            "adaptive_cfl" => true,
-            "target_cfl" => 0.2,
-            "divergence_velocity_limit" => 20.0,
-            "coriolis_latitude" => 44.5,
-            "surface_heat_flux" => 50.0,
-            "cd_drag" => 2.5e-3,
-            "max_flow_snapshots" => 400,
-            "allow_analytical_fallback" => false,
-            "turbulence_closure" => "smagorinsky"
-        ),
-        "storage" => Dict{String, Any}(
-            "output_path" => joinpath("outputs", "particle_tracking.jld2"),
-            "enable_checkpoint" => true,
-            "checkpoint_prefix" => "checkpoint_TethysFlow",
-            "checkpoint_schedule_seconds" => 21600.0,
-            "checkpoint_dir" => "",
-            "checkpoint_cleanup" => false,
-            "checkpoint_keep" => 3
-        ),
-        "visualization" => Dict{String, Any}(
-            "interactive_map" => true,
-            "animate_hydro" => false,
-            "anim_variable" => "dashboard",
-            "anim_fps" => 10,
-            "anim_format" => "mp4",
-            "anim_depth" => -2.5,
-            "anim_overlay_particles" => false,
-            "anim_output_path" => ""
-        ),
-        "runtype" => Dict{String, Any}(
-            "use_gpu" => false,
-            "fallback_to_cpu" => false,
-            "seed" => 42
-        ),
-        "observations" => Dict{String, Any}(
-            "bottom_temperature_file" => "",
-            "profile_file" => "",
-            "assimilation_method" => "none",
-            "nudging_tau_seconds" => 3600.0,
-            "qc_vmin" => -5.0,
-            "qc_vmax" => 40.0,
-            "B" => 1.0,
-            "R" => 1.0
-        )
+    path = normpath(joinpath(@__DIR__, "..", "..", "configs", "default.toml"))
+    isfile(path) || error(
+        "The shipped default configuration was not found at $(path). " *
+        "get_default_configuration() reads configs/default.toml so the API default and " *
+        "the documented configuration cannot drift apart."
     )
+    cfg = TOML.parsefile(path)
+    for (section, values) in _DEFAULT_EXTRA_SECTIONS
+        sec = get!(cfg, section, Dict{String, Any}())
+        for (k, v) in values
+            get!(sec, k, deepcopy(v))
+        end
+    end
+    return cfg
 end
 
 # --- TOML File I/O ---

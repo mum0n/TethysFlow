@@ -1,0 +1,183 @@
+All five audits are in, and the cross-checks I ran myself agree with them where the claims were most consequential. Here is the consolidated analysis.
+
+# TethysFlow deep audit
+
+Scope: every file under `projects/TethysFlow` — 33 Julia sources, 9 test files, 3 scripts, `TethysFlowRun.jl`, `visualize.jl`, both TOML configs, the Makefile, the manuscript `TethysFlow.md`, `TethysFlowApi.md`, `README.md`, `references.bib`, and `media/generate_figures.jl`. Sibling packages (`Tethys`, `TethysBathy`, `TethysClimateData`, `Oceananigans`) were consulted only where a documented claim could not be judged from this tree alone. Severity is my own: **H** = wrong results, data loss, or a central documented claim that is false; **M** = wrong metadata, silent substitution, or a misleading contract; **L** = stale text, edge case, or hygiene.
+
+---
+
+## 1. Documentation consistency
+
+The same system is described in four places (`README.md`, `TethysFlowApi.md`, `TethysFlow.md`, TOML comments), and they disagree on concrete values. Almost every disagreement is a stale copy rather than a different design.
+
+### 1.1 Manuscript and README
+
+- **[M] Production grid.** `README.md:181` says `528 × 320 × 23` with a `400 m` floor. `configs/scotian_shelf.toml:45-61` says `nx = 576`, `ny = 448`, `nz = 32`, `z_min = -500.0`; `README.md:95-101` and `TethysFlow.md:83-97` agree with the config.
+- **[M] Horizontal diffusivity.** `TethysFlow.md:99` (Table 2) gives `κ_h = 25.0 m² s⁻¹`; `TethysFlow.md:128` and `configs/scotian_shelf.toml:151` give `5.0`.
+- **[M] Smoothing.** `TethysFlow.md:91` says "four passes of Laplacian smoothing (α = 0.5)". The production config sets `smoothing_passes = 2` (`configs/scotian_shelf.toml:69`; asserted in `test_sponge.jl:310`). Four is the code default, not the production value. α = 0.5 is correct.
+- **[H/M] Sea ice.** `TethysFlow.md:11` and `:138` describe a coupled 0-layer sea-ice parameterization, and `enable_sea_ice = true` (`configs/scotian_shelf.toml:85`) with working code and tests. But `TethysFlow.md:241` calls the fluxes "ice-free", `:248` frames coupled sea-ice models as out of scope, `:258` says sea ice is "omitted", and `:262` lists a winter sea-ice flux mask as future work. `README.md` never mentions sea ice at all. The abstract is the correct one.
+- **[M] SST restoring.** `TethysFlow.md:138` applies Haney restoring at `15 W m⁻² K⁻¹`; `:239` says "no fixed-target SST restoring" and `:249` says "constant-target Haney SST restoring is disabled". The code has both: a field-target Haney term when GLORYS SST is available (`sea_ice.jl:153-159`, installed in `hydrodynamic_model.jl:978-1010`), and a constant-target wrapper when it is not (`driver.jl:1034-1048`, default target 12 °C). "Disabled" is false in both cases; "constant-target" is false whenever the field target is missing.
+- **[M] Run length and end date.** `TethysFlow.md:176` says 548 days total, `517` days of archive "through 2021-05-01". 2020 is a leap year, so 517 days after 2020-01-01 is 2021-06-01 (`TethysFlow.md:180` and `configs/scotian_shelf.toml:158` say so). `:180` pairs "548-day integration" with "4,137 three-hourly snapshots", but 4,137 = 8 × 517 + 1, i.e. the 517-day archive. `:258` calls it "the 517-day production run" while `:180` says the integration "completed cleanly" and `:258` speaks of "following completion" — the document does not settle whether the run is finished.
+- **[M] Substep count.** `TethysFlow.md:74,128` say 45 barotropic substeps. `driver.jl:1215` does configure `substeps = 45`, but Oceananigans trims the averaging kernel to its 32 positive weights, and the `f_sub ≈ 0.04404` quoted at `TethysFlow.md:172` (and asserted at `test_sponge.jl:224`) is exactly the value for 32 executed substeps, not 1/45. The two statements in the manuscript cannot both describe the run.
+- **[M] Time step bounds.** `TethysFlow.md:104,162` and `configs/scotian_shelf.toml:161` give `Δt ∈ [5, 600] s`, while `TethysFlow.md:209` says Δt "ramps smoothly from 3.0 s". `driver.jl:1649` initializes `Δt = 0.10 × sim_dt = 3.0 s`, below the configured floor; the floor applies only once the CFL controller runs.
+- **[L] Coriolis reference.** `TethysFlow.md:124-126` writes `f = f0 + β[−(x−x0) sinθg + (y−y0) cosθg]` with `φ0 = 45.95°N`. The implementation (`projection.jl:116-117`) uses `βx = +β sinθ`, `βy = +β cosθ`, which is correct for `grid_convergence_angle` returning the grid x-axis bearing measured counter-clockwise from east (confirmed: at the domain centre the angle is exactly 24.5°). The manuscript's x-term sign is wrong, and `coriolis_latitude` actually defaults to 44.5°N (`options.jl:487`, always passed at `driver.jl:1267`), not 45.95°N.
+- **[L] CFL self-consistency.** `TethysFlow.md:209` reports `C_adv ≈ 0.48–0.56` against a target of 0.55.
+- **[L] Uncited reference.** `Haney_1971` is in `references.bib` but never cited, although Haney restoring is discussed in prose. All other citation keys resolve (the only apparent orphan, "gmail", is the author's email address).
+
+### 1.2 API reference
+
+- **[M] Depth-axis order.** `TethysFlowApi.md:75` says the depth axis runs "surface to `max_save_depth`", and `:170` says "ordered from surface to depth". The store writes Oceananigans k order, so index 1 is the deepest level. This is asserted in `test_store.jl:298-301`, `test_figures.jl:19-20` ("Deepest-first ordering: surface is at k = 3"), `test_animation.jl:20,39`, and stated in `hydrodynamic_access.jl:25-28`. The documented bottom-field recipe happens to be order-independent, but any consumer that trusts the doc will be wrong.
+- **[M] Variables that are not in the store.** `eta` is documented (`:85`) but the driver writes only `u, v, w, T, S` (`driver.jl:1833`); η goes only to the JLD2 archive. `bathymetry` is documented as a variable (`:86`) but exists only as the `bottom_height` root attribute.
+- **[M] Diagnostics.** `:127-131` presents `rho`, `N2`, `Ri`, `zeta` as 3-D outputs. The function returns `(density, stratification, salinity_stratification, diffusion, viscosity, richardson, vorticity)`, and `vorticity` is a 2-D `(nx, ny)` field computed at the surface level only (`hydrodynamic_access.jl:241-260`).
+- **[M] Root metadata contract.** `:90-97` says the store root records `OCEAN_PARAMETER_KEYS` including `bottom_height`. `OCEAN_PARAMETER_KEYS` (`simulation_result.jl:43-57`) does not contain `bottom_height` but does contain `ocean_parameters_resolved` and `schema_version`; the Zarr writer records a different attribute set entirely (`tethys_output.jl:1068-1081`); and `write_simulation_result` is called only from `test_grid_mask.jl:27`, never from `src`. A store produced by the pipeline would not satisfy `open_simulation_result`.
+- **[L] "Exports".** `:7-14` lists as exports `ocean_store_root`, `assimilation_status`, `report_assimilation_status`, `store_interval_count`, `extract_hydrodynamic_dataset`, `compute_hydrodynamic_diagnostics`, `two_segment_z_faces`, `stretched_tanh_z_faces`, `scotian_shelf_z_faces`, and `run_hydrodynamic_simulation!`. None are exported. The examples call them qualified, so only the overview is wrong.
+- **[L] Return field.** `:61` says `run_segment_simulation` returns `output_store`; it returns `output_path` (`driver.jl:1861`).
+- **[L] Aliases.** `:112-114` says the returned fields are "also aliased as `lon`, `lat`, `z`" and "`T`, `S`". The returned NamedTuples contain no such keys.
+
+### 1.3 README beyond the table
+
+- **[M] `Tethys.store_root()`** (`README.md:51`) does not exist in `Tethys`. `store_root` lives in `TethysClimateData`; `TethysFlow.ocean_store_root()` returns `…/lakehouse/TethysFlow`, and `assimilation_status` reports `TethysClimateData.store_root()` (`…/lakehouse/Tethys`) in the same file (`data_assimilation.jl:1002,1070`). Two different "store roots" are in play.
+- **[M] `GeodataOutputCallback`** (`README.md:164`) does not exist; the writer is `TethysOutputCallback` (`tethys_output.jl:202`).
+- **[M] "Patankar-implicit" `BulkDrag`** (`README.md:118`). `BulkDrag` in Oceananigans 0.113 uses the default explicit time discretization; implicit drag would require an IMEX flux discretization.
+- **[M] `allow_analytical_fallback`** (`README.md:83`) is documented as raising an error when data are missing. It is parsed, stored, round-tripped, and never read.
+- **[L] `--viz` "standalone HTML maps"** (`README.md:13,29`): `interactive_map` and `anim_overlay_particles` are stored but never consumed; `run_segment_viz` produces PNGs and optionally one animation.
+- **[L] `--all` bullet** (`README.md:27`) lumps `--all` with the stage flags: "Execute a specific pipeline stage (and its prerequisites), or the full sequence including `--viz` (`--all`)".
+- **[L] Wave-CFL formula** (`README.md:158`): the 1-D form `c(Δt/N_sub)/Δx` is not what the code checks, which uses `fractional_step_size` and the 2-D metric `hypot(1/Δx, 1/Δy)` (`simulation.jl:317-336`). `TethysFlow.md:171-172` has it right.
+
+### 1.4 Configuration comments
+
+`configs/scotian_shelf.toml` carries a substantial stale narrative:
+
+- `:133-134` "max_dt_seconds = 360.0 … target_wave_cfl = 0.35" vs actual 600.0 and 0.70 (`:162,165`); "H = 400 m" vs `z_min = -500`.
+- `:139-140` "0.5\*cd\*dx = 2.7 and 0.5\*cd\*dy = 5.2": with `cd = 2.5e-3`, `dx = dy = 2000 m`, both are 2.5. The layer-resolved drag formula is also the opposite of the claim that drag dominates at every speed (`simulation.jl:413-431`; the old bug this describes was fixed, per `test_sponge.jl:175-193`).
+- `:188` "exact 10-step multiple of max_dt_seconds = 360 s" vs 600 s.
+- `:192-203` the checkpoint discussion argues about 1800 s and "six hours", while the value is 432000 s (5 days).
+- `:9` uses `-output_dir=...`; the CLI accepts only `--output-dir`.
+
+---
+
+## 2. Narrative style
+
+The three documents serve different genres and their registers differ appropriately: the README is operational and imperative, the API reference is terse and declarative, the manuscript is scholarly. The problems are internal drift within each document, not the difference between them.
+
+- **The manuscript is two documents in one.** The Results section opens in the past tense ("completed cleanly", `:180`), reports real numbers, then switches to future-tense proposals: "Planned full-run diagnostics" (`:210`), "Quantitative transport benchmarks (to be populated)" (`:216`), "Observational skill metrics (to be populated)" (`:222`), and whole subsections that are only "Evaluation of…" and "Assessment of…" bullets (`:212-222`). The Conclusions then speak of a "clear roadmap following completion of the 517-day production run" (`:258`). A reader cannot tell whether this is a post-hoc validation paper or a design proposal. Either the planned material belongs in a "Future work" section, or the completed material belongs in a technical report.
+- **Abstract.** It is two sentences; the second runs ~130 words and packs six coupled components plus a metric. It is also the only place in the manuscript with first person ("We couple", `:11`), and it quotes "a 1.00 °C bottom-temperature RMSE (r = 0.951) across the Scotian Shelf" without the qualifier the body is careful to give (`:198`: "these records were assimilated … assimilated fit"). The body is more honest than the abstract.
+- **Terminology drift.** The same closure is `CATKE` in the manuscript (`:43,66,75,128,227,235,242,248`) and `nemotke` in Table 2 (`:100`) and the config; `:nemotke` is in fact an alias that constructs `CATKEVerticalDiffusivity()` (`hydrodynamic_model.jl:1082-1083`), and the alias is never explained. The boundary vocabulary is worse: `PerturbationAdvection` (manuscript), `flather_chapman` (config), "radiation" (config comment `:91`), "relaxation" (`[boundaries] method`), and "sponge" (manuscript) name one setup, and `obc_type` selects none of them (`hydrodynamic_model.jl:447` always builds `PerturbationAdvection`). `Lakehouse`/`lakehouse`, `bottom-temperature`/`bottom temperature`, and "ocean store"/"flow solution"/"Tethys store" for the same artifact also vary.
+- **Figures are second-class.** Tables are numbered and captioned (Tables 1–3); the three figures (`:200-204`) are unnumbered, have no figure captions, and are never referenced from the text. That is a formal inconsistency in a manuscript otherwise carefully typeset.
+- **Changelog comments masquerading as documentation.** `simulation.jl` and `driver.jl` contain historical narration ("This replaced inspecting a JLD2 timeseries archive", "reduced from 3.0 for stability"), test sets named "Audit regressions", and the config comments above are fossils of earlier parameter choices. The stated house style asks comments to record invariants and assumptions, not history; the stale numbers are the direct cost of the current habit.
+- **Legacy narrative from the package split.** `TethysFlowRun.jl` and `driver.jl:2189-2218` speak of "this half" and "the larval half"; `run_segment_visualize` errors that it belongs to `TethysDrift` while `run_segment_viz` is implemented here; the driver prints `[Segment 1/8] … [Segment 5/8]` although this package has five segments (four ocean plus viz); `[Segment 2/8] Spherical Grid` prints even for the planar Lambert production grid; test scratch directories are still `_test_geoceanmodel`.
+- **Depth conventions are individually documented but collectively confusing.** The store uses negative z, deepest first; `[grid] depths` are positive downward; `z_min` is negative; observation depths are positive downward; the vertical-grid CSV is negative ascending, the opposite of the inline list (`load_vertical_grid_csv` errors on positive input). The API doc's own example defends against both signs (`ds.depths[k] > 0 ? -… : …`), which shows the ambiguity is known. One convention per interface, stated once, would remove a class of bugs.
+- The manuscript is otherwise clean of the usual filler: no "Crucially"/"Notably" openers, no triadic tails. "Gracefully reverting" (`:138`) is the one filler adverb, and "defines a clear roadmap" (`:258`) the closest thing to a closing metaphor.
+
+---
+
+## 3. Code correctness and logic
+
+### High
+
+- **The configured NWA bathymetry is downgraded to ETOPO 2022 for the production domain.** `TethysBathy.BATHYMETRY_COVERAGE[:nwa]` is `lon (-72, -42), lat (40, 64)` (`TethysClimateData/src/sources/bathymetry.jl:297`), and `resolve_bathymetry` warns and substitutes `:etopo` whenever the request is not fully contained (`TethysBathy/src/resolve.jl:233-236`). The production data envelope reaches 39.0°N (`configs/scotian_shelf.toml:18`) and the grid request with margin reaches ~39.86°N, so the NWA request fails and ETOPO is ingested wholesale, while `bathy_source` metadata still records `nwa_bathymetry`. This contradicts `README.md:85` ("no silent fallback to etopo2022" — it warns, but it falls back) and `TethysFlow.md:91` (which describes a per-cell ETOPO gap-fill, not a whole-region substitution). Related: TethysBathy drops the requested `resolution_deg` on the `:nwa` branch, so the native 15″ soundings are not requested anyway.
+- **The `SimulationResult` handover contract is never written by a run.** `OCEAN_PARAMETER_KEYS` (`simulation_result.jl:43-57`) and `write_simulation_result` exist, but the only caller is `test_grid_mask.jl:27`. The Zarr writer records a different attribute set (`tethys_output.jl:1068-1081`), and the Oceananigans JLD2 checkpoint has no `ocean_parameters` group. `open_simulation_result` would fail on any store the pipeline produces, so the documented TethysFlow→TethysDrift coupling is currently test-only.
+
+### Medium
+
+- **A completed store is deleted without warning when `auto_restart = false`.** The restart branch chain (`driver.jl:1594-1626`) handles incomplete stores and complete+auto-restart, but not complete+no-restart; it falls through, `resume = false`, and `TethysOutputCallback` runs `rm(store; recursive=true)` (`tethys_output.jl:270-272`). Checkpoints are left behind, so a later auto-restart run can resume from a checkpoint that does not match the fresh store.
+- **The observation window is shifted by the spin-up.** `t_hi = sim_duration + 15 d` (`driver.jl:1115`) while the run ends at `spinup + sim_duration` (`:1489`). For the Scotian run the last ~31 days are never assimilated, and the window is centred on the archive start rather than on the run.
+- **`storage.output_path` silently outranks `output_dir`** (`conversion.jl:225-226`), exactly the "second source of truth" the config comments say must not exist. The default `output_path` is `outputs/particle_tracking.jld2` (`configuration.jl:259`) treated as a run directory, and `output_path` is dropped on save.
+- **`max_save_depth` is not sign-normalized** (`conversion.jl:272`, unlike every other depth) and a non-positive value silently means "save all levels" (`tethys_output.jl:683-687`). If no level qualifies, the whole water column is stored instead of erroring (`:688`).
+- **Sponge width units are inferred from magnitude**: on a `RectilinearGrid`, `sponge_width < 10` is multiplied by 111 000 (`hydrodynamic_model.jl:718-722`). An explicit 5 km sponge and a 5-degree sponge are distinguished by a magic threshold.
+- **The vertical-grid CSV uses the opposite sign convention to inline `depths`** (`grid_bathymetry.jl:246-263` requires negative ascending faces; `conversion.jl:300-303` documents positive-downward inline depths).
+- **Unrecognized enum strings fall through to arbitrary behavior** instead of erroring, despite the documented "if a value is not recognised the run stops" policy: `turbulence_closure` typo → `ConvectiveAdjustmentVerticalDiffusivity` (`hydrodynamic_model.jl:1082-1091`); `hydrography_source` → synthetic profile (`driver.jl:1427-1438`); `[atmosphere] source` → atmospheric heat flux silently off (`conversion.jl:346-366`); `tidal_placement` typo → `:both`, the configuration whose artificial `w` is documented as 8–13 m/s (`hydrodynamic_model.jl:856-858`); `vertical_stretching_mode` typo → Oceananigans default spacing (`driver.jl:549-550`).
+- **`turbulence_closure = "nemotke"` builds CATKE, not NEMO TKE.** `:nemotke`, `:catke`, `:tke` all map to `CATKEVerticalDiffusivity()` (`hydrodynamic_model.jl:1082-1083`). The manuscript attributes CATKE to Gaspar et al. (NEMO TKE), and `hydrodynamic_model.jl:205` tells users to "pass `closure = :catke` for the library's prognostic NEMO-TKE closure" — wrong closure and wrong symbol for what the code then does.
+- **Sea-ice state is not checkpointed.** `h_ice` lives in the global `WeakKeyDict _MODEL_SEA_ICE` (`sea_ice.jl:265`), not in model fields or the output dictionary. On restart `h_ice = 0`, and `update_sea_ice!` computes `dt = t_now - 0`, so the first callback can grow ice to `h_max` in one step (`sea_ice.jl:297`). The coupled parameterization does not survive a restart.
+- **Sea-ice clamps discard energy.** Growth is capped at `h_max = 3 m` and the unconsumed latent heat is dropped while the surface temperature is still set to freezing (`sea_ice.jl:324-326`); meltwater salinity is floored at 0.5 PSU (`:342`). These are conservation errors, not just guards.
+- **The production closure's mixing fields are never published.** `simulation.jl:1033-1043` extracts only `:νₑ`, but CATKE exposes `κu`/`κc`, so the archived dissipation/viscosity are constant-proxy fields, not CATKE's. A nearby comment still refers to `NEMOTKE`, which does not exist in this Oceananigans version.
+- **The Haney term is not ice-attenuated** while the bulk term is (`sea_ice.jl:144-159`): under ice the SST restoring fights the insulation the same code applies to the bulk flux.
+- **The nominal 30-day salinity restoring is ~9 days in the top cell.** `v_piston = 10/τ` applied to a 3 m surface cell gives an effective τ of about 9 days (`hydrodynamic_model.jl:1014-1015`, `sea_ice.jl:189-195`), not the documented 30.
+- **Drag CFL target and abort threshold disagree.** The controller drives `max(adv, 0.5·drag)` to 0.55, i.e. `cd|u|Δt/Δz ≤ 1.1`; the run aborts only when the composite exceeds 1.0 at minimum Δt, i.e. drag up to 2.0 (`simulation.jl:423,431,1729-1738`). At the floor, Δt is clamped and the run continues above target with no warning.
+- **OI kernels assume uniform vertical spacing.** `L_z = 15 m` is applied with one mean `dz` (`data_assimilation.jl:788,851,869-871`); on the production grid (3–5 m surface, 18–37 m deep) the effective σ is ~3–5 m near the surface and ~18–35 m at depth.
+- **OI truncation is inconsistent.** The gridded kernel is cut at 2σ (edge weight e⁻² ≈ 0.135) and 15 d (e⁻²·³ ≈ 0.10), discarding mass; the standalone `optimal_interpolation` uses 3σ for the same kernel (`:179` vs `:866-868`).
+- **OI weight formula differs from the documented one when R = 0.** The docstring gives `w = den/(den + R/B)`; the code returns `min(1, d)` when `R = 0` (`:973` vs `:655`), and the production nudging branch always passes `R = 0` (`driver.jl:1151`).
+- **`variable` silently falls back to temperature** for any unknown tracer name (`data_assimilation.jl:552`), and the CSV branch ignores it entirely.
+- **`max_distance` is both the hard cutoff and the e-folding length** (`exp(-best_d2/r_max2)`, `:329-338`): weight is e⁻¹ at the cutoff, then jumps to zero.
+- **`ocean_store_root` does not resolve the registry the README describes.** It returns `lakehouse/TethysFlow` unless an env override exists, while `assimilation_status` reports `TethysClimateData.store_root()` = `lakehouse/Tethys` (`data_assimilation.jl:992-1003,1070`). The override heuristic (`isdir(cand) ? override/TethysFlow : override`) makes the root depend on whether a subdirectory happens to exist, and it still honors legacy names `GEOCEAN_STORE_ROOT`/`GEODATA_LAKEHOUSE`.
+- **`:boundary` tidal placement falls back to full-domain body forcing** when no lateral sponge is active and no coordinate range is supplied (`hydrodynamic_model.jl:891-900`), contrary to the documented contract that `:boundary` restricts the tide to the sponge.
+- **`load_observation_csv` docstring says empty or missing paths return empty vectors** (`:205-206`); the code errors on a missing file (`:215`).
+- **Cached inputs are validated by coverage, not identity.** A cached ETOPO grid passes the `nwa_bathymetry` spacing test, and a cached 110 m coastline satisfies a request for 10 m (`grid_bathymetry.jl:562-571`; `driver.jl:235-254`).
+- **Purge and restart paths do not follow the configured locations.** `--overwrite`/`--blank-state` only clear `output_dir/checkpoints` and `output_dir/*.attempt`, not a configured `checkpoint_dir` or `hydro_model_file` (`TethysFlowRun.jl:284-291`); the store is anchored on `dirname(hydro_model_file)` while visualization and purge use `output_dir` (`driver.jl:1485-1490,1895`).
+- **`get_default_configuration` disagrees with `configs/default.toml`** on roughly fifty keys, including spellings (`tides.constituents` vs `tidal_constituents`, `boundaries.sponge_timescale` vs `sponge_timescale_seconds`), a legacy file-style `storage.output_path`, missing `spinup_hours` (→ 720 h default) and missing `min_dt_seconds` (→ 2 s default).
+- **`HydrodynamicOptions` carries TethysDrift's configuration** (`[biology]`, `[dvm]`, `[molting_and_settlement]`, `[tessellation]`), round-trips it through `--save-config`, and neither README nor the manuscript mentions it. `test_config.jl:17-21` treats these sections as part of TethysFlow's contract.
+- **Non-finite tracers are replaced and the run continues.** `_sanitize_tracers!` substitutes `T → 12 °C`, `S → 35 PSU` (`driver.jl:2228-2246`), at setup, on restart, and at the final guard. This is the silent fallback the project's own conventions forbid; a corrupted checkpoint becomes a plausible-looking ocean.
+- **Animation velocity units are wrong on the main path.** `_fast_zarr_frame_2d` returns `hypot(u,v) × 100` (cm/s), `u,v × 100`, `w × 1000` (mm/s) (`visualize.jl:492-501`), while the labels say m s⁻¹ (`:380-388,556`); the fallback reader returns unscaled m/s (`:432-448`). Two paths, two units, one label.
+- **`visualize.jl` fabricates a −1000 m sea floor** when the store has no bathymetry (`:132`), which then treats every point as wet ocean, against the project's stated rule that constant sentinels carry no bathymetric information. Its two coastline fallbacks both raise: a `.geojson` path is rejected by `load_coastline_polygons`, and `Tethys.SCOTIAN_SHELF_COASTLINE` does not exist in `Tethys` (it is a `TethysClimateData` constant; `TethysBathy.bundled_coastline()` is what the package code uses).
+- **`store_interval_count` can return allocated capacity, not committed slices.** `_count_written_intervals` stops only at a non-monotone entry (`driver.jl:118-141`). A leading placeholder (spin-up not a multiple of the output interval) or a short run leaves trailing placeholders that are monotone and counted. `visualize.jl:97-119` implements a different heuristic for the same quantity.
+- **Resume validates shape but not depth values** (`tethys_output.jl:796-797`): resuming with the same `nz` but different `[grid] depths` pairs old depth coordinates with new data.
+- **Legacy JLD2/NamedTuple readers fabricate fields**: `T = 4.5 °C` when absent, `w = 0`, `η = 0` (`hydrodynamic_access.jl:757,807,824,1104-1111`), while the Zarr branch uses NaN and the file argues elsewhere that a constant "looks exactly like an observation".
+- **Forcing gaps become zero forcing.** An all-missing wind or shortwave series yields zero stress or zero insolation (`open_data.jl:830,346-349`); pointwise NaN in 3-D atmospheric fields is not rejected (`:911-989,1073-1096`); relative humidity is not unit-checked, so a 0–1 fraction file is read as 0.8 % (`:891-894,462-463,642`).
+- **Tidal v harmonics are sliced on the u grid**: `lon_v`/`lat_v` are read but never used (`tides.jl:649-653,680-684`), contradicting the reader's own docstring; a differently sized v grid gives a `BoundsError`.
+- **`t_ref` is optional in `read_tidal_velocity_harmonics`** (default `nothing`), and omitting it silently skips the equilibrium/nodal correction (`tides.jl:596-602`); the docstring does not mention the argument.
+
+### Low (representative)
+
+- `_sanitize` of metadata: `data_assimilation.jl:145-146` allows `B = 0` in one path and rejects it in another.
+- Bilinear sampler indexes element 0 on a one-node axis (`open_data.jl:229-232,631-634,685-688`).
+- `regrid_to_model_grid` cannot handle the rotated production grid, undocumented (`tethys_integration.jl:42-50`).
+- Sidecar freshness relies on Zarr directory mtimes (`tethys_integration.jl:184`).
+- Cloud-cover metadata says units "1" while values are percent (`winds.jl:299`).
+- Half-cell rounding jitter in tidal/stress masks (`hydrodynamic_model.jl:67-68`; `sea_ice.jl:233-234`).
+- `resolve_tidal_forcing` is dead code and its provenance table would classify GLORYS as carrying tide (`tidal_forcing.jl:62-85,124-205`).
+- Tidal elevation reader maps only `missing` to 0, so NaN land propagates, against its docstring (`tides.jl:425-426`).
+- Tidal tendency docstring has the sign of the imaginary term wrong (`tides.jl:1154` vs `:1196`).
+- `TidalCoefficientGrid` does not check runtime `nx`/`ny` against type parameters (`tides.jl:1072-1073`).
+- `read_tidal_harmonics` documents m/s but does not convert cm/s (`tides.jl:21-22,159-162`).
+- Hardcoded Zenodo URLs in tide error strings instead of the manifest (`tides.jl:345-346,605-606`).
+- Holdout partitioning depends on the time origin and input format, and on `hash`, which is only stable within a Julia version (`data_assimilation.jl:463`).
+- The time vector is silently truncated on read (`simulation.jl:2360`).
+- `seawater_freezing_temperature` returns 0 for negative salinity instead of erroring (`hydrodynamic_model.jl:1984-1988`).
+- Two Earth-radius constants and a literal π/180 coexist (`data_assimilation.jl:310` vs `:785-786,325`).
+
+---
+
+## 4. Tests, scripts, and tooling
+
+- **The suite is broad and genuinely adversarial** (GPU isbits checks, NaN-masking, restart rollback, CFL regressions, projection round trips, tide phases). It is stronger than most research code of this size. Weak spots:
+  - `parse_requested_segments` (`test/runtests.jl:74-91`) warns on a typo and then runs *all* segments, the opposite of the CLI's documented "typo is an error" policy.
+  - Test scratch directories still use the pre-rename `_test_geoceanmodel` names.
+  - Tests mutate Oceananigans internals directly (`m_res2.clock.time`, `:245-246`), which is brittle across upgrades, and `test_config.jl` encodes TethysDrift's sections as TethysFlow's contract.
+- **`scripts/validate_hindcast.jl`** is consistent with the deepest-first store order (`k_bot` first finite from index 1) and its GLORYS branch is correct for surface-first NetCDF (`gnz:-1:1`) — but the two conventions sit side by side without a comment, so a future edit to either will likely break it. Its GLORYS comparison indexes the file's time axis with the calendar month (`g_T[gi,gj,gkb,mo_m]`), silently assuming 12 monthly records starting in January. It also compares GLORYS on a different observation subset than the model (n = 221 vs 222 for Misaine, 3 vs 7 for French/Middle Bank), so the manuscript's "head-to-head on the exact same observation points" is not exact.
+- **`media/generate_figures.jl`** duplicates the store-order-dependent `k_bot` logic and uses an all-or-nothing bilinear mask (all four corners finite), whereas the main output path renormalizes weights across wet corners. Its winter/summer color range (−1.5, 11 °C) can saturate deep-basin values.
+- **`scripts/extract_habitat_archive.jl`** is consistent with the store order and the negative-z convention; its `bottom_depth` is correctly the deepest wet centre under that order.
+- **`scripts/convert_rds_observations_to_parquet.jl`** parses CSV with `split(line, ',')`, so a quoted comma in the `source` column shifts every subsequent field; it also hardcodes `C:\Program Files\R` as a Windows fallback.
+- `.gitignore` ignores `outputs/` at any depth, so the checked-in-looking `test/outputs/` artifacts are in fact ignored. It also ignores `Manifest.toml`, which is arguable for an application-style project but deliberate per the comment.
+
+---
+
+## 5. What checked out
+
+To calibrate the negative findings: the following documented claims were verified and hold.
+
+- The inverse-projected footprint: I computed 40.0553–51.6672°N, 70.8816–52.6102°W from the ±576 × ±448 km box, matching `TethysFlow.md:83` and the config comment. The convergence angle at the centre is exactly 24.5°.
+- Grid construction uses `extent/N`, giving exactly 2000 m spacing for 576 × 448 over 1152 × 896 km.
+- The 33 vertical faces in the config match the manuscript's list (up to the ellipsis), with Δz ∈ [3, 37] m.
+- WENO is fifth order; the EOS is TEOS-10 with ρ₀ = 1025 kg m⁻³; bottom drag is `BulkDrag` with c_d = 2.5 × 10⁻³.
+- The 2-D barotropic CFL uses `fractional_step_size` and `hypot(1/Δx, 1/Δy)`; the drag CFL is layer-resolved and applies the 0.5 factor at the return.
+- The Jerlov coefficients (R = 0.78, ζ₁ = 1.4 m, ζ₂ = 7.9 m) and column shortwave conservation are asserted by tests.
+- The Simpson–Hunter arithmetic and the two quoted χ values (1.48, 4.27) are correct.
+- The wind pipeline: 4 × 3 query lattice → 16 × 12 model lattice, bilinear, Large & Pond drag, vector rotation at each node.
+- Output masking order (native mask → renormalized reprojection → second mask), `bottom_height` sign convention (negative in the ocean), vector unrotation, zstd/level-7/byte-shuffle compression, and 12-bit rounding.
+- All CLI flags documented in the README are implemented, including both `--save-config` forms; `--overwrite` keeps `inputs/` (confirmed in `Tethys.purge_run_state`); `auto_restart` defaults to true.
+- Tidal constituent frequencies, astronomical arguments and nodal factors match standard values; the 2.4 KB tidal coefficient footprint is real; the holdout partition is deterministic per cast.
+- The sponge weight taper is quadratic and the test's arithmetic matches the manuscript.
+
+---
+
+## 6. Suggested priority
+
+1. Decide the bathymetry question: either widen the NWA request handling (per-cell ETOPO gap-fill) or record the actual source in metadata. The current run is ETOPO while the paper says NWA.
+2. Wire `write_simulation_result` into the pipeline, or remove the contract from the API doc.
+3. Fix the completed-store deletion and the spin-up-shifted observation window.
+4. Bring `TethysFlow.md` in line with the config (grid table, κ_h, passes, run length and dates, sea ice, SST restoring, substeps) and split completed results from planned work.
+5. Correct the API reference's depth ordering, variable list, diagnostics, and export claims.
+6. Fix the animation unit scaling, and the `vic`-coastline/`−1000 m` fallbacks in `visualize.jl`.
+7. Address the silent enum fallbacks and the sea-ice restart state before trusting long checkpointed runs.
+
+The documentation is unusually ambitious for a project of this size, and most of its failures are staleness rather than ignorance: the numbers were right for an earlier configuration. The code is generally careful about the invariants it asserts in tests; the recurring weakness is that configuration knobs and documented contracts are not always wired to anything.

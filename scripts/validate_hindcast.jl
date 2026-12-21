@@ -56,7 +56,40 @@ function _harmonic_fit_m2_s2(t_sec::Vector{Float64}, y::Vector{Float64})
     return (m2_amp = m2_amp, m2_phase_deg = m2_ph, s2_amp = s2_amp, s2_phase_deg = s2_ph)
 end
 
+"""
+    _nc_time_datetimes(ds, name = "time") -> Vector{DateTime}
+
+Datetimes of a NetCDF time coordinate. NCDatasets may already return a time type;
+otherwise the CF `units` attribute ("<unit> since <epoch>") is parsed.
+"""
+function _nc_time_datetimes(ds, name = "time")
+    haskey(ds, name) || return DateTime[]
+    raw = ds[name][:]
+    isempty(raw) && return DateTime[]
+    first(raw) isa Dates.TimeType && return DateTime.(raw)
+    units = string(get(ds[name].attrib, "units", ""))
+    m = match(
+        r"^\s*(\w+)\s+since\s+(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?",
+        units
+    )
+    isnothing(m) && error("Cannot interpret time units '$(units)' for variable $(name).")
+    num(capture, default) = isnothing(capture) ? default : parse(Int, capture)
+    epoch = DateTime(
+        parse(Int, m.captures[2]), parse(Int, m.captures[3]), parse(Int, m.captures[4]),
+        num(m.captures[5], 0), num(m.captures[6], 0), num(m.captures[7], 0)
+    )
+    unit = lowercase(m.captures[1])
+    factor = unit in ("seconds", "second", "secs", "sec", "s") ? 1.0 :
+             unit in ("minutes", "minute", "mins", "min") ? 60.0 :
+             unit in ("hours", "hour", "hrs", "hr", "h") ? 3600.0 :
+             unit in ("days", "day", "d") ? 86400.0 :
+             error("Unsupported time unit '$(unit)' for variable $(name).")
+    return [epoch + Millisecond(round(Int64, Float64(v) * factor * 1000.0)) for v in raw]
+end
+
 function _classify_bank(lon::Float64, lat::Float64)::String
+    # The rectangles are approximate and overlap. They are tested in this order
+    # and the first match wins, so earlier names take precedence in overlap zones.
     if -60.0 <= lon <= -57.5 && 44.8 <= lat <= 46.2
         return "Misaine Bank"
     elseif -59.8 <= lon <= -57.0 && 43.8 <= lat <= 44.8
@@ -155,11 +188,13 @@ function main()
         )
         has_glorys = isfile(glorys_file)
         g_lons = Float64[]; g_lats = Float64[]; g_T = Array{Float64, 4}(undef, 0, 0, 0, 0)
+        g_times = DateTime[]
         g_kbot = zeros(Int, 0, 0)
         if has_glorys
             NCDataset(glorys_file, "r") do gds
                 g_lons = Float64.(gds["longitude"][:])
                 g_lats = Float64.(gds["latitude"][:])
+                g_times = _nc_time_datetimes(gds)
                 raw_g = gds["thetao"][:, :, :, :]
                 g_T = Float64.(coalesce.(raw_g, NaN))
             end
@@ -192,8 +227,16 @@ function main()
         for m in snap_keys
             T3 = Float64.(g["T"][:, :, :, m])
             dt_m = origin_dt + Second(round(Int64, times[m]))
-            mo_m = Dates.month(dt_m)
             yr_m = Dates.year(dt_m)
+            # Resolve the GLORYS record from the file's own time coordinate rather
+            # than assuming 12 monthly records starting in January.
+            gt_idx = 0
+            if has_glorys && !isempty(g_times)
+                nearest = argmin([abs(Dates.value(t - dt_m)) for t in g_times])
+                within_month = abs(Dates.value(g_times[nearest] - dt_m)) <=
+                               15 * 86_400_000
+                gt_idx = within_month ? nearest : 0
+            end
             for idx in by_snap[m]
                 lo = obs_lon[idx]; la = obs_lat[idx]; ov = obs_val[idx]
                 ii = argmin(abs.(lons .- lo))
@@ -207,12 +250,12 @@ function main()
                 push!(get!(by_bank_mod, bank, Float64[]), mv)
                 push!(get!(by_bank_obs, bank, Float64[]), ov)
 
-                if has_glorys && yr_m == 2020
+                if has_glorys && yr_m == 2020 && gt_idx > 0
                     gi = argmin(abs.(g_lons .- lo))
                     gj = argmin(abs.(g_lats .- la))
                     gkb = g_kbot[gi, gj]
                     if gkb > 0
-                        gv = g_T[gi, gj, gkb, mo_m]
+                        gv = g_T[gi, gj, gkb, gt_idx]
                         if isfinite(gv)
                             push!(glo_all, gv); push!(obs_glo, ov)
                             push!(get!(by_bank_glo, bank, Float64[]), gv)

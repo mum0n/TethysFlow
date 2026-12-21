@@ -62,12 +62,19 @@ Oceananigans.Architectures.on_architecture(
     m.mask_bay, m.x0, m.inv_dx, m.nx, m.y0, m.inv_dy, m.ny,
     m.weights === nothing ? nothing : Oceananigans.Architectures.on_architecture(to, m.weights)
 )
+# Nearest host cell for a coordinate, with an explicit tie rule. `round` is
+# tie-to-even, so a coordinate exactly halfway between two cell centres would map
+# to the left or the right neighbour depending on the parity of the index; flooring
+# the shifted offset always selects the cell on the right of the face instead.
+@inline function _nearest_cell_index(coord, origin, inv_spacing, n)
+    raw = floor(Int, (coord - origin) * inv_spacing + 0.5) + 1
+    return clamp(raw, 1, n)
+end
+
 @inline function (m::TidalMask)(x, y, z)
     (m.mask_bay && m.weights !== nothing) || return 1.0
-    ix = round(Int, (x - m.x0) * m.inv_dx) + 1
-    iy = round(Int, (y - m.y0) * m.inv_dy) + 1
-    i = ix < 1 ? 1 : (ix > m.nx ? m.nx : ix)
-    j = iy < 1 ? 1 : (iy > m.ny ? m.ny : iy)
+    i = _nearest_cell_index(x, m.x0, m.inv_dx, m.nx)
+    j = _nearest_cell_index(y, m.y0, m.inv_dy, m.ny)
     @inbounds return Float64(m.weights[i, j])
 end
 
@@ -198,16 +205,25 @@ stepping, checkpointing and JLD2 output machinery and therefore only needs the m
   TEOS-10 is a full equation of state rather than the linearised form used previously, so
   buoyancy and N² differ from the old `LinearEquationOfState` results  -  this is an accuracy
   improvement, not a like-for-like swap.
-- `coriolis` is left at the library default, `HydrostaticSphericalCoriolis`. The previous
-  manual builder used `FPlane(latitude = 44.5)`, which freezes f and omits the β term; over a
-  42-47.5 °N domain the β term is not negligible, so the spherical form is more appropriate.
-- `closure` defaults to `VerticalScalarDiffusivity` with the caller's `ν`/`κ`, matching the
-  previous behaviour. Pass `closure = :catke` for the library's prognostic NEMO-TKE closure.
-- `free_surface = SplitExplicitFreeSurface(grid; substeps = 45)`. The previous builder used
-  `ImplicitFreeSurface`; the split-explicit barotropic solver is cheaper and is what the
-  library considers the standard choice. The substep count is fixed rather than derived
-  from a CFL, so the barotropic Courant number depends on the time step: the adaptive
-  step controller caps `Δt` so that `c·(Δt/45)/Δx ≤ 0.5`, with `c = sqrt(g·H)`.
+- `coriolis` defaults to `HydrostaticSphericalCoriolis` on a `LatitudeLongitudeGrid`
+  and to `ProjectedBetaPlane` (at the projection's latitude and convergence angle) on a
+  `RectilinearGrid`; an explicitly supplied `coriolis` is used unchanged. The previous
+  manual builder used `FPlane(latitude = 44.5)`, which freezes f and omits the β term;
+  over a 42-47.5 °N domain the β term is not negligible, so the spherical form is more
+  appropriate.
+- `closure` defaults to `ConvectiveAdjustmentVerticalDiffusivity` on the caller's
+  background `ν`/`κ`. Pass `closure = :catke` for CATKE, Oceananigans' one-equation
+  prognostic TKE closure (in the NEMO lineage); `:nemotke` and `:tke` are legacy aliases
+  for `:catke`, not a separate NEMO TKE scheme. `:smagorinsky` and `:amd` select those
+  lateral closures, and an unrecognised symbol is an error.
+- `free_surface` is forwarded unchanged when supplied; the driver builds
+  `SplitExplicitFreeSurface(grid; substeps = 45)`. A fixed substep request is not the
+  number of substeps executed: Oceananigans trims the averaging kernel to its last
+  positive weight, so with the default kernel 32 of the 45 requested substeps run and
+  the barotropic step is `fractional_step_size ≈ 0.04404` of `Δt` rather than `Δt/45`.
+  The barotropic Courant number is therefore
+  `c·Δt·0.04404·hypot(1/Δx, 1/Δy) ≤ target_wave_cfl`, with `c = sqrt(g·H)`, and it
+  depends on the time step because the substep count is fixed.
 - The quadratic seabed friction is applied as a `BulkDrag` bottom boundary condition with
   the caller's `cd_drag`. `HydrostaticFreeSurfaceModel` has no `bottom_drag` or
   `cd_drag` keyword in this build, and `Default` is not part of Oceananigans' public API,
@@ -223,6 +239,12 @@ stepping, checkpointing and JLD2 output machinery and therefore only needs the m
   `:boundary` restricts tidal relaxation to the open-boundary sponge layer so barotropic
   tidal waves enter and propagate hydrostatically across the continental shelf. Pass `:interior`
   only when simulating closed unconstrained basins without lateral sponges.
+- `obc_type` is validated but does not select between distinct numerical schemes: the open
+  lateral boundaries always use Oceananigans' `PerturbationAdvection` relaxation
+  (`sponge_tau` inflow timescale, infinite outflow timescale), and `:clamped` installs no
+  lateral boundary condition at all. `:flather_chapman` and `:radiation` are accepted labels
+  because the TOML configuration uses them; they do not implement Flather-Chapman or
+  radiation conditions.
 """
 
 """
@@ -713,7 +735,16 @@ function build_hydrodynamic_model(
         end
     end
     monthly_entries = MonthlyBoundaryEntry[]
-    use_open_bcs = sponge_active && obc_type in (:flather_chapman, :radiation, :perturbation_advection)
+    # `obc_type` is a configuration label, not a switch between distinct schemes:
+    # `_apply_lateral_obcs!` always installs Oceananigans' `PerturbationAdvection`
+    # relaxation, and `:clamped` simply installs no lateral boundary condition. The
+    # labels `:flather_chapman` and `:radiation` are retained because the TOML files
+    # use them; they do not select Flather-Chapman or radiation physics.
+    obc_type in (:flather_chapman, :radiation, :perturbation_advection, :clamped) || error(
+        "Unknown obc_type $(repr(obc_type)). Valid values are :flather_chapman, " *
+        ":radiation, :perturbation_advection, or :clamped (no lateral OBC)."
+    )
+    use_open_bcs = sponge_active && obc_type !== :clamped
 
     eff_sponge_width = if base_g isa Oceananigans.Grids.RectilinearGrid
         sponge_width < 10.0 ? Float64(sponge_width * 111_000.0) : Float64(sponge_width)
@@ -1012,7 +1043,19 @@ function build_hydrodynamic_model(
     # Install gentle surface salinity (SSS) restoring toward the monthly boundary target
     # field when requested (proxies missing river runoff / P-E to preserve shelf halocline).
     if :S in active_tracers && Float64(sss_restoring_timescale) > 0.0 && !isnothing(target_S_field)
-        v_piston = 10.0 / Float64(sss_restoring_timescale)
+        # A top flux enters the top cell as F/Δz_top, so restoring that cell over exactly
+        # `sss_restoring_timescale` requires a piston velocity of Δz_top/τ. The previous
+        # fixed 10 m/τ gave ~9 days for a 3 m surface cell instead of the requested 30.
+        z_top = Float64(Oceananigans.Grids.znode(1, 1, cpu_base_g.Nz + 1, cpu_base_g,
+                                                Center(), Center(), Face()))
+        z_bot = Float64(Oceananigans.Grids.znode(1, 1, cpu_base_g.Nz, cpu_base_g,
+                                                Center(), Center(), Face()))
+        dz_top = z_top - z_bot
+        dz_top > 0.0 || error(
+            "SSS restoring was requested, but the surface cell thickness is $(dz_top) m. " *
+            "A restoring flux normalised by a non-positive thickness is undefined."
+        )
+        v_piston = dz_top / Float64(sss_restoring_timescale)
         top_sss_bc = FluxBoundaryCondition(
             FieldSalinityRestoringFlux(target_S_field, v_piston);
             discrete_form = true
@@ -1079,9 +1122,28 @@ function build_hydrodynamic_model(
     active_closure = if eff_closure !== nothing && !(eff_closure isa Symbol)
         eff_closure
     else
-        vertical_closure = if eff_closure isa Symbol && eff_closure in (:nemotke, :catke, :tke)
-            CATKEVerticalDiffusivity()
+        # `:nemotke` and `:tke` are legacy spellings for `:catke`. CATKE is a
+        # one-equation TKE closure in the NEMO lineage, not NEMO's own TKE scheme.
+        closure_sym = if eff_closure === nothing
+            :convective_adjustment
+        elseif eff_closure in (:catke, :nemotke, :tke)
+            :catke
+        elseif eff_closure in (:smagorinsky, :smagorinsky_lilly)
+            :smagorinsky
+        elseif eff_closure in (:amd, :anisotropic_minimum_dissipation)
+            :amd
+        elseif eff_closure === :convective_adjustment
+            :convective_adjustment
         else
+            error(
+                "Unknown turbulence closure $(repr(eff_closure)). Valid values are " *
+                ":catke (aliases :nemotke, :tke), :smagorinsky (alias " *
+                ":smagorinsky_lilly), :amd (alias :anisotropic_minimum_dissipation), " *
+                ":convective_adjustment, a closure object, or nothing."
+            )
+        end
+        vertical_closure = closure_sym === :catke ?
+            CATKEVerticalDiffusivity() :
             ConvectiveAdjustmentVerticalDiffusivity(
                 VerticallyImplicitTimeDiscretization();
                 convective_κz = 1.0,
@@ -1089,17 +1151,16 @@ function build_hydrodynamic_model(
                 background_κz = Float64(κ),
                 background_νz = Float64(ν)
             )
-        end
         has_hdiff = Float64(horizontal_viscosity) > 0.0 ||
                     Float64(horizontal_diffusivity) > 0.0
         h_scalar = has_hdiff ? HorizontalScalarDiffusivity(
             ν = Float64(horizontal_viscosity),
             κ = Float64(horizontal_diffusivity)
         ) : nothing
-        if eff_closure isa Symbol && eff_closure in (:smagorinsky, :smagorinsky_lilly)
+        if closure_sym === :smagorinsky
             has_hdiff ? (vertical_closure, SmagorinskyLilly(), h_scalar) :
                 (vertical_closure, SmagorinskyLilly())
-        elseif eff_closure isa Symbol && eff_closure in (:amd, :anisotropic_minimum_dissipation)
+        elseif closure_sym === :amd
             has_hdiff ? (vertical_closure, AnisotropicMinimumDissipation(), h_scalar) :
                 (vertical_closure, AnisotropicMinimumDissipation())
         else
@@ -1980,11 +2041,17 @@ using the UNESCO / Millero (1978) thermodynamic formulation:
 ```math
 T_{\\text{freeze}}(S) = -0.0575 S + 0.00171 S^{1.5} - 0.000215 S^2
 ```
+The polynomial is defined for \$S \\ge 0\$; a negative salinity is a domain error rather
+than a value, because \$S^{1.5}\$ is not real there and returning 0 °C would silently
+substitute fresh-water freezing for a state that cannot exist.
 """
 @inline function seawater_freezing_temperature(S::Real)::Float64
     s_val = Float64(S)
-    if s_val < 0.0
-        return 0.0
+    if !isfinite(s_val) || s_val < 0.0
+        error(
+            "seawater_freezing_temperature is undefined for S = $(s_val) PSU; " *
+            "salinity must be finite and non-negative."
+        )
     end
     return -0.0575 * s_val + 0.00171 * (s_val^1.5) - 0.000215 * (s_val^2)
 end
