@@ -19,7 +19,7 @@ using CairoMakie
 using Dates
 using Statistics
 using Tethys
-using TethysBathy
+using Tethys: TethysBathy
 
 const SUPPORTED_VARIABLES = (
     :temperature,
