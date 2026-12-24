@@ -2,16 +2,22 @@
 title: "TethysFlow.jl: A Regional Hydrodynamic Ocean Circulation Model and Historical Reanalysis Framework"
 subtitle: "Physical formulation, GPU-accelerated Oceananigans implementation, observation assimilation, and Scotian Shelf validation"
 author:
-  - name: Jae S. Choi
-    affiliation: Bedford Institute of Oceanography, Fisheries and Oceans Canada, Dartmouth, Nova Scotia, Canada
-    email: choi.jae.seok@gmail.com
-    orcid: 0000-0003-3632-5723
+  - "Jae S. Choi"
 date: "December 2026"
 abstract: |
-  This manuscript documents the conceptual architecture, physical formulation, numerical discretization, forcing design, observation assimilation, and quantitative validation of the TethysFlow regional hydrodynamic circulation model, configured for the Scotian Shelf, southern Gulf of St. Lawrence, and southwestern Newfoundland continental margin. Built in Julia on the Oceananigans.jl GPU-accelerated hydrostatic finite-volume dynamical core and paired with the Tethys geospatial lakehouse, the model integrates the three-dimensional Boussinesq primitive equations at 2.0 km horizontal resolution on a shelf-aligned Lambert Conformal Conic grid with 32 stretched z-levels extending to 500 m depth. We couple coastal Jerlov Type III penetrative shortwave radiation, spatially varying ERA5 bulk air-sea fluxes, a 0-layer thermodynamic sea-ice parameterization, monthly GLORYS12V1 lateral sponge boundaries, boundary-only TPXO9 astronomical tides, and time-windowed gridded Optimal Interpolation assimilation of historical bottom-temperature and CTD profile archives, achieving a 1.00 °C bottom-temperature RMSE (r = 0.951) across the Scotian Shelf (assimilated fit, not an independent validation).
+  This manuscript documents the conceptual architecture, physical formulation, numerical discretization, forcing design, observation assimilation, and quantitative validation of the TethysFlow regional hydrodynamic circulation model, configured for the Scotian Shelf, southern Gulf of St. Lawrence, and southwestern Newfoundland continental margin. Built in Julia on the Oceananigans.jl GPU-accelerated hydrostatic finite-volume dynamical core and paired with the Tethys geospatial lakehouse, the model integrates the three-dimensional Boussinesq primitive equations at 2.0 km horizontal resolution on a shelf-aligned Lambert Conformal Conic grid with 32 stretched z-levels extending to 500 m depth. We couple coastal Jerlov Type III penetrative shortwave radiation, spatially varying ERA5 bulk air-sea fluxes, a 0-layer thermodynamic sea-ice parameterization, monthly GLORYS12V1 lateral sponge boundaries, boundary-only TPXO9 astronomical tides, and time-windowed gridded Optimal Interpolation assimilation of historical bottom-temperature and CTD profile archives, achieving a 1.00 °C bottom-temperature RMSE (r = 0.951) across the Scotian Shelf (assimilated fit, not an independent validation). Across the full 2020 annual cycle, the hindcast resolves a pronounced northeast-to-southwest benthic thermal gradient from Southern GSL (2.49 ± 3.27 °C, 78.8% <= 4 °C) and Misaine Bank (3.24 ± 1.60 °C, 79.5% <= 4 °C) through Sable Island Bank (7.28 ± 2.71 °C) to Emerald Basin (8.16 ± 2.45 °C) and Western / Browns Bank (9.14 ± 2.83 °C, 3.1% <= 4 °C), partitioning snow crab Crab Fishing Areas from cold N-ENS (4.02 ± 2.08 °C, 98.2% <= 7 °C) through transitional S-ENS (6.27 ± 2.25 °C, 64.0% <= 7 °C) to warm CFA 4X (8.30 ± 2.32 °C, 29.1% <= 7 °C).
 bibliography: references.bib
-fontsize: 11pt
-geometry: margin=1in
+papersize: letter
+fontsize: 10pt
+geometry: margin=2.0cm
+header-includes:
+  - \usepackage{etoolbox}
+  - \usepackage{listings}
+  - \AtBeginEnvironment{longtable}{\scriptsize\setlength{\tabcolsep}{3pt}\renewcommand{\arraystretch}{1.15}}
+  - \lstset{basicstyle=\ttfamily\scriptsize,breaklines=true,breakatwhitespace=false,columns=fullflexible,keepspaces=true,frame=none}
+  - \setlength{\emergencystretch}{1.5em}
+  - \sloppy
+  - '\AtBeginDocument{\author{Jae S. Choi \\[0.3em] \normalsize Bedford Institute of Oceanography, Fisheries and Oceans Canada, Dartmouth, Nova Scotia, Canada \\[0.2em] \small choi.jae.seok@gmail.com \quad ORCID: 0000-0003-3632-5723}}'
 ---
 
 # Introduction
@@ -66,7 +72,7 @@ Every physical variable in the dynamical core is either *prognostic* (stepped fo
 | Turbulent kinetic energy | $e$ | Prognostic | Cell centers | Subgrid vertical turbulence intensity for `CATKE` ($\text{m}^2\,\text{s}^{-2}$) |
 | Seawater density | $\rho$ | Diagnostic | Cell centers | Nonlinear TEOS-10 density $\rho(T, S, z)$ ($\text{kg m}^{-3}$) |
 
-: Table 1. Core prognostic and diagnostic state variables of the `TethysFlow` hydrodynamic model.
+: Core prognostic and diagnostic state variables of the `TethysFlow` hydrodynamic model.
 
 In operational terms, one baroclinic time step $\Delta t$ executes five sequential actions:
 
@@ -105,7 +111,7 @@ Seafloor topography is constructed from Canadian Hydrographic Service 15-arc-sec
 | Integration & spin-up | `sim_duration_hours` (after spin-up), `spinup_hours` | $12408\ \text{h}$ ($517\ \text{d}$ archived), $744\ \text{h}$ ($31\ \text{d}$ Dec 2019) |
 | Output & checkpoint cadence | `output_schedule_seconds`, `checkpoint_schedule_seconds` | $10800\ \text{s}$ ($3\ \text{h}$), $432000\ \text{s}$ ($5\ \text{d}$) |
 
-: Table 2. Summary of geometric, physical, forcing, and numerical parameters for the Scotian Shelf production configuration (`configs/scotian_shelf.toml`).
+: Summary of geometric, physical, forcing, and numerical parameters for the Scotian Shelf production configuration (`configs/scotian_shelf.toml`).
 
 ## Governing Equations and Subgrid Parameterizations
 
@@ -203,6 +209,38 @@ Because these records were assimilated into the production hindcast, the metrics
 
 ![Observed versus simulated bottom temperature (°C) across the 2020–2021 Scotian Shelf hindcast window from the Lakehouse Parquet archive.](media/fig_validation_skill.png)
 
+## Regional Characterization and Bottom-Temperature Regime
+
+To characterize physical habitat differences across the model domain, we summarize calendar year 2020 (`366` daily fields from `outputs/habitat_daily.zarr`, archived in `media/regional_hydrography_summary.csv`) across ten physiographic subregions (consistent with `scripts/validate_hindcast.jl` plus adjacent channels and margins) and the three DFO snow crab Crab Fishing Areas (`N-ENS`, `S-ENS`, and `CFA 4X`). Metrics include median depth (with 10th to 90th percentile span), annual and seasonal bottom temperature ($T_{\text{bot}}$), seasonal amplitude (maximum minus minimum daily spatial median), benthic thermal habitat fractions ($\le 4\,^\circ\text{C}$ core snow crab habitat and $\le 7\,^\circ\text{C}$ larval settlement ceiling), annual mean bottom salinity ($S_{\text{bot}}$), summer surface-to-bottom thermal stratification ($\Delta T_{\text{JAS}} = T_{\text{surf}} - T_{\text{bot}}$), and near-bed current speed:
+
+| Region ($n$ cells) | Depth med (p10-p90, m) | $T_{\text{bot}}$ mean $\pm$ SD ($^\circ$C) | JFM / AMJ / JAS / OND ($^\circ$C) | Amp. ($^\circ$C) | $\le 4$ / $\le 7\,^\circ$C (%) | $S_{\text{bot}}$ (PSU) | $\Delta T_{\text{JAS}}$ ($^\circ$C) | Speed mean / p90 (m s$^{-1}$) |
+|:---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Misaine Bank** (6,138) | 116 (61-174) | 3.24 $\pm$ 1.60 | 3.30 / 2.48 / 3.35 / 3.82 | 1.89 | 79.5 / 97.0 | 33.80 | 13.15 | 0.049 / 0.106 |
+| **Banquereau** (3,948) | 61 (42-174) | 5.60 $\pm$ 2.59 | 4.80 / 4.93 / 5.17 / 7.48 | 4.39 | 35.1 / 71.1 | 33.60 | 11.92 | 0.055 / 0.112 |
+| **French / Middle Bank** (2,700) | 116 (61-154) | 7.11 $\pm$ 1.88 | 7.27 / 6.06 / 7.37 / 7.73 | 3.72 | 6.8 / 40.3 | 33.80 | 11.05 | 0.045 / 0.087 |
+| **Sable Island Bank** (3,135) | 61 (28-99) | 7.28 $\pm$ 2.71 | 5.44 / 6.18 / 8.00 / 9.46 | 5.46 | 11.9 / 43.5 | 33.18 | 10.56 | 0.053 / 0.102 |
+| **Emerald Basin / Central** (5,033) | 134 (72-214) | 8.16 $\pm$ 2.45 | 8.63 / 7.63 / 8.03 / 8.36 | 2.58 | 9.8 / 23.1 | 34.18 | 10.49 | 0.052 / 0.100 |
+| **Western / Browns Bank** (9,013) | 99 (35-174) | 9.14 $\pm$ 2.83 | 8.48 / 7.98 / 8.56 / 11.51 | 5.43 | 3.1 / 19.0 | 34.24 | 10.19 | 0.061 / 0.125 |
+| **Southern GSL** (22,943) | 51 (8-99) | 2.49 $\pm$ 3.27 | 1.68 / 2.07 / 3.25 / 2.93 | 1.82 | 78.8 / 93.8 | 31.75 | 13.45 | 0.040 / 0.081 |
+| **Cabot Strait / Laurentian Ch.** (5,866) | 415 (314-446) | 4.93 $\pm$ 1.07 | 5.15 / 4.54 / 5.01 / 5.04 | 2.33 | 25.3 / 99.8 | 34.63 | 11.07 | 0.062 / 0.120 |
+| **SW Nfld. / St. Pierre** (16,299) | 99 (42-194) | 5.63 $\pm$ 3.71 | 4.18 / 4.89 / 6.17 / 7.26 | 5.25 | 38.9 / 62.7 | 33.58 | 9.13 | 0.050 / 0.102 |
+| **Scotian Slope / Deep** (47,293) | 482 (482-482) | 6.83 $\pm$ 1.07 | 6.84 / 6.66 / 6.74 / 7.08 | 0.81 | 1.0 / 62.2 | 35.04 | 13.77 | 0.086 / 0.160 |
+| *N-ENS (CFA North)* (5,484) | 314 (51-446) | 4.02 $\pm$ 2.08 | 3.42 / 3.45 / 4.43 / 4.76 | 1.83 | 48.3 / 98.2 | 33.90 | 11.80 | 0.065 / 0.128 |
+| *S-ENS (CFA South)* (54,620) | 415 (61-482) | 6.27 $\pm$ 2.25 | 6.22 / 5.78 / 6.13 / 6.96 | 1.34 | 19.3 / 64.0 | 34.39 | 12.73 | 0.068 / 0.136 |
+| *CFA 4X* (27,974) | 194 (72-482) | 8.30 $\pm$ 2.32 | 7.83 / 7.70 / 8.38 / 9.29 | 2.15 | 2.7 / 29.1 | 34.57 | 11.84 | 0.075 / 0.151 |
+
+: Annual and seasonal regional hydrography and bottom-temperature characterization for calendar year 2020 (`habitat_daily.zarr`). Note that depths at the `Scotian Slope / Deep` category saturate at the `481.5 m` deepest wet grid-cell center within the `500 m` archive limit.
+
+![Seasonal bottom-temperature cycles across Scotian Shelf, Gulf of St. Lawrence, and margin subregions (Panel A, spatial medians) and DFO snow crab Crab Fishing Areas (Panel B, spatial medians and interquartile ranges) during calendar year 2020.](media/fig_regional_bottom_temp_cycles.png)
+
+Distinct physical regimes emerge across the domain (Table 3 and Figure 4):
+
+- **Cold, buoyant subpolar refugia (Southern GSL and Misaine Bank)**: The shallow Southern GSL (median $51\ \text{m}$, $S_{\text{bot}} = 31.75\ \text{PSU}$) experiences sub-zero winter surface water ($T_{\text{surf, JFM}} = -0.94\,^\circ\text{C}$), strong summer stratification ($\Delta T_{\text{JAS}} = 13.45\,^\circ\text{C}$), and the coldest annual bottom temperature ($2.49 \pm 3.27\,^\circ\text{C}$, $78.8\% \le 4\,^\circ\text{C}$). Misaine Bank ($116\ \text{m}$) forms the coldest eastern Scotian Shelf refuge ($3.24 \pm 1.60\,^\circ\text{C}$), with minimal seasonal swing ($1.89\,^\circ\text{C}$), $79.5\%$ of benthic area-days $\le 4\,^\circ\text{C}$, and $97.0\% \le 7\,^\circ\text{C}$.
+- **Thermally stable deep-channel conduits (Cabot Strait / Laurentian Channel and Scotian Slope)**: Beneath the Cold Intermediate Layer, the deep Laurentian Channel ($415\ \text{m}$, $S_{\text{bot}} = 34.63\ \text{PSU}$) remains buffered at $4.93 \pm 1.07\,^\circ\text{C}$ ($99.8\% \le 7\,^\circ\text{C}$), while the Scotian Slope ($S_{\text{bot}} = 35.04\ \text{PSU}$) holds $6.83 \pm 1.07\,^\circ\text{C}$ with the smallest seasonal amplitude ($0.81\,^\circ\text{C}$) and strongest near-bed currents (mean $0.086$, p90 $0.160\ \text{m s}^{-1}$).
+- **Seasonally ventilated outer banks (Banquereau, Sable Island, SW Newfoundland / St. Pierre)**: Shallow outer banks ($61$ to $99\ \text{m}$) exhibit the largest seasonal bottom-temperature swings ($4.39$ to $5.46\,^\circ\text{C}$) as autumn mixing erodes the seasonal thermocline and warms the seabed rapidly from spring minima to autumn maxima (e.g., Sable Island Bank rises from $5.44\,^\circ\text{C}$ in JFM to $9.46\,^\circ\text{C}$ in OND; Banquereau from $4.80$ to $7.48\,^\circ\text{C}$).
+- **Slope-Water-influenced central basins and warm western shelf (Emerald Basin, French / Middle Bank, Western / Browns Bank)**: Deep central basins such as Emerald Basin ($134\ \text{m}$, $S_{\text{bot}} = 34.18\ \text{PSU}$) stay persistently warm ($8.16 \pm 2.45\,^\circ\text{C}$, only $9.8\% \le 4\,^\circ\text{C}$), reflecting warm Slope Water intrusion through the Scotian Gulf. Western / Browns Bank is the warmest subregion ($9.14 \pm 2.83\,^\circ\text{C}$, peaking at $11.51\,^\circ\text{C}$ in OND), with only $3.1\%$ of area-days $\le 4\,^\circ\text{C}$ and $19.0\% \le 7\,^\circ\text{C}$.
+- **Management-scale gradient across snow crab CFAs**: Aggregating the daily fields onto DFO polygon boundaries separates **N-ENS** (mean $4.02 \pm 2.08\,^\circ\text{C}$, $48.3\% \le 4\,^\circ\text{C}$, $98.2\% \le 7\,^\circ\text{C}$), transitional **S-ENS** ($6.27 \pm 2.25\,^\circ\text{C}$, $19.3\% \le 4\,^\circ\text{C}$, $64.0\% \le 7\,^\circ\text{C}$), and thermally marginal **CFA 4X** ($8.30 \pm 2.32\,^\circ\text{C}$, $2.7\% \le 4\,^\circ\text{C}$, $29.1\% \le 7\,^\circ\text{C}$). This $4.28\,^\circ\text{C}$ northeast-to-southwest contrast directly explains the habitat-viability gradient reported in coupled `TethysDrift` simulations, where $100\%$ of N-ENS releases originate in viable habitat compared with only $9.0\%$ in CFA 4X.
+
 ## Numerical Stability, Time-Stepping, and Computational Performance
 
 - **GPU memory and throughput**: On a `6.0 GiB` (`6.44 GB`) NVIDIA RTX 1000 Ada GPU, model assembly on the $(576, 448, 32)$ grid leaves `2.47 GB` of free device memory entering `run!` (`2.07 GB` free after initial kernel compilation and stepping). After initial JIT compilation ($\approx 30\ \text{s}$), sustained integration proceeds at $\approx 1.0\text{–}1.3\ \text{s}$ per baroclinic iteration.
@@ -218,8 +256,8 @@ Because these records were assimilated into the production hindcast, the metrics
 ## Water-Mass Structure and Seasonal Thermal Evolution
 
 - **Three-layer vertical stratification**: Cross-shelf hydrographic transects (e.g., Halifax and Louisbourg sections) illustrating winter convective homogenization, spring–summer surface warming, preservation of the sub-surface Cold Intermediate Layer ($30\text{–}100\ \text{m}$), and warm, saline deep Slope Water ($> 150\ \text{m}$) penetrating shelf basins and the Laurentian Channel [@Petrie_Drinkwater_1993; @Brickman_et_al_2018].
-- **Benthic thermal regime**: Spatial maps and daily animations of bottom temperature extracted at the deepest wet $z$-level above the immersed seabed, resolving sharp thermal contrasts between cold shallow banks/inner-shelf troughs and warmer deep basins—a direct physical covariate for cold-water benthic species such as snow crab (*Chionoecetes opilio*).
-- **Observational skill metrics (to be populated)**: Bias, root-mean-square error, and seasonal correlation of simulated surface and bottom temperature/salinity against Atlantic Zone Monitoring Program (AZMP) hydrographic sections, DFO multispecies trawl bottom temperatures, and moored thermistors.
+- **Benthic thermal regime**: Spatial maps (Figure 2), regional summary tables (Table 3), and full-year 2020 seasonal cycles (Figure 4) extracted at the deepest wet $z$-level above the immersed seabed resolve sharp contrasts between cold subpolar refugia (Southern GSL, Misaine Bank, N-ENS), seasonally ventilated outer banks (Banquereau, Sable Island, Browns Bank), and Slope-Water-influenced deep basins (Emerald Basin).
+- **Observational skill summary**: Across `2,104` bottom-temperature records (2020 to 2021), assimilated hindcast RMSE is $1.00\,^\circ\text{C}$ ($r = 0.951$, Bias $-0.30\,^\circ\text{C}$), outperforming `GLORYS12V1` ($1.39\,^\circ\text{C}$) across every shelf subregion. Out-of-sample cross-validation using `holdout_fraction` and AZMP surface-to-bottom transects remain queued as follow-up evaluations.
 
 ## Tidal Propagation and Mixing Fronts
 
@@ -228,7 +266,7 @@ Because these records were assimilated into the production hindcast, the metrics
 
 # Model Assumptions, Weaknesses, and Implications
 
-Every numerical ocean model trades physical generality for computational tractability. Making those simplifications explicit clarifies which physical phenomena are resolved mechanistically, where systematic biases may arise, and how model outputs should be interpreted in downstream oceanographic and ecological analyses (Table 3).
+Every numerical ocean model trades physical generality for computational tractability. Making those simplifications explicit clarifies which physical phenomena are resolved mechanistically, where systematic biases may arise, and how model outputs should be interpreted in downstream oceanographic and ecological analyses (Table 4).
 
 | Model Component | Core Assumption | Structural Weakness | Practical Implication |
 |:---|:---|:---|:---|
@@ -241,7 +279,7 @@ Every numerical ocean model trades physical generality for computational tractab
 | Freshwater & sea ice | St. Lawrence runoff implicit in boundary salinity; 0-layer thermodynamic ice | No explicit river-plume buoyancy source; ice has no dynamics, temperature, or snow cover | May overestimate winter cooling in the southern Gulf of St. Lawrence and under-stratify nearshore spring plumes; ice extent and export are crude |
 | Subgrid closures (`CATKE` + constant $\nu_h, \kappa_h$) | One-equation vertical TKE and fixed horizontal scalar diffusion | Parameterized mixing rates are model-dependent proxies rather than first-principles turbulence | CIL erosion rate and cross-shelf-break heat exchange remain sensitive to $(\nu_h, \kappa_h)$ and `CATKE` calibration |
 
-: Table 3. Summary of core physical and numerical assumptions, corresponding structural weaknesses, and operational implications for the Scotian Shelf configuration.
+: Summary of core physical and numerical assumptions, corresponding structural weaknesses, and operational implications for the Scotian Shelf configuration.
 
 ## Implications for Physical and Ecological Interpretation
 
@@ -253,7 +291,7 @@ Every numerical ocean model trades physical generality for computational tractab
 
 # Conclusions
 
-`TethysFlow` provides a self-contained, GPU-accelerated regional ocean modeling framework in Julia capable of integrating the $2.0\ \text{km}$, 32-level Scotian Shelf–southern Gulf of St. Lawrence–southwestern Newfoundland margin within a $6\ \text{GiB}$ GPU memory budget. Combining a shelf-aligned Lambert Conformal Conic grid with rotated $\beta$-plane Coriolis, $500\ \text{m}$ Laurentian Channel vertical coverage, spatially resolved ERA5 bulk air-sea fluxes, four-edge `GLORYS12V1` radiation/sponge boundaries with coastal flood-filling, boundary-only TPXO9 tidal forcing, exact two-dimensional split-explicit barotropic wave CFL control, and `Float32` sponge/forcing device optimization yields stable, physically consistent integration at $\Delta t \approx 220\text{–}320\ \text{s}$.
+`TethysFlow` provides a self-contained, GPU-accelerated regional ocean modeling framework in Julia capable of integrating the $2.0\ \text{km}$, 32-level Scotian Shelf, southern Gulf of St. Lawrence, and southwestern Newfoundland margin within a $6\ \text{GiB}$ GPU memory budget. Combining a shelf-aligned Lambert Conformal Conic grid with rotated $\beta$-plane Coriolis, $500\ \text{m}$ Laurentian Channel vertical coverage, spatially resolved ERA5 bulk air-sea fluxes, four-edge `GLORYS12V1` radiation/sponge boundaries with coastal flood-filling, boundary-only TPXO9 tidal forcing, exact two-dimensional split-explicit barotropic wave CFL control, and `Float32` sponge/forcing device optimization yields stable, physically consistent integration at $\Delta t \approx 220$ to $320\ \text{s}$. Across the 2020 annual cycle, the hindcast achieves a $1.00\,^\circ\text{C}$ bottom-temperature RMSE ($r = 0.951$) and characterizes the full $4.28\,^\circ\text{C}$ northeast-to-southwest benthic thermal gradient separating cold subpolar refugia (Southern GSL $2.49\,^\circ\text{C}$, Misaine Bank $3.24\,^\circ\text{C}$, N-ENS $4.02\,^\circ\text{C}$) from warm, Slope-Water-influenced central basins and western banks (Emerald Basin $8.16\,^\circ\text{C}$, CFA 4X $8.30\,^\circ\text{C}$, Western / Browns Bank $9.14\,^\circ\text{C}$).
 
 Recognizing the model's explicit assumptions—hydrostatic $z$-level dynamics, monthly-mean lateral boundaries, coarse sea-ice thermodynamics, no explicit river plumes, and masked upper Bay of Fundy geometry—the completed 517-day production run leaves the following next steps:
 

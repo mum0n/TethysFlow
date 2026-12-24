@@ -1,5 +1,7 @@
 # TethysFlow
 
+> **Interactive Animation**: [Scotian Shelf Hydrodynamic Temperature Animation](https://mum0n.github.io/TethysFlow/) ([direct MP4](https://mum0n.github.io/TethysFlow/hydrodynamic_temperature_animation.mp4))
+
 `TethysFlow` is a regional hydrostatic ocean circulation model built on `Oceananigans.jl` and integrated with the `Tethys` geospatial data layer and the `TethysBathy` bathymetry and coastline repository. It ingests published bathymetric, coastline, atmospheric, tidal, and hydrographic products, constructs an immersed-boundary computational grid, integrates the three-dimensional primitive equations, and persists realized circulation fields to self-contained Zarr stores.
 
 ## Architectural Overview
@@ -164,14 +166,17 @@ Output writing begins after `spinup_hours` of integration. Full model state chec
 
 `TethysOutputCallback` streams snapshots to `<output_dir>/hydrodynamics.zarr` at cadence `output_schedule_seconds` down to `max_save_depth`. On projected planar grids with `reproject = true`, velocity vectors are rotated by the local grid convergence angle $\gamma$ to true East/North, all fields are bilinearly reprojected onto a regular geographic grid, and dry/sub-seabed cells are masked to `NaN` using the reprojected `bottom_height` (persisted in `.zattrs`).
 
-Two-dimensional depth-slice animations and regional temperature assessments can be generated via [`visualize.jl`](visualize.jl):
+Two-dimensional depth-slice animations, regional temperature assessments, and manuscript regional summaries can be generated via [`visualize.jl`](visualize.jl) and [`media/characterize_regions.jl`](media/characterize_regions.jl):
 
 ```bash
 julia --project=. visualize.jl animate speed 0.0 ../lakehouse/TethysFlow/scotian_shelf/hydrodynamics.zarr
 julia --project=. visualize.jl animate --variable=temperature --depth=-50 --store=../lakehouse/TethysFlow/scotian_shelf/hydrodynamics.zarr
 julia --project=. visualize.jl animate --variable=speed --bottom --store=../lakehouse/TethysFlow/scotian_shelf/hydrodynamics.zarr
 julia --project=. visualize.jl assessment --store=../lakehouse/TethysFlow/scotian_shelf/hydrodynamics.zarr
+julia --project=. media/characterize_regions.jl
 ```
+
+`media/characterize_regions.jl` reads the archived daily habitat store (`outputs/habitat_daily.zarr`) and writes a calendar-year 2020 hydrographic summary (`media/regional_hydrography_summary.csv`) and seasonal bottom-temperature cycle figure (`media/fig_regional_bottom_temp_cycles.png`) across ten Scotian Shelf/margin subregions and the three DFO snow crab CFAs (`N-ENS`, `S-ENS`, and `CFA 4X`).
 
 See [`TethysFlowApi.md`](TethysFlowApi.md) for exported functions, output schemas, and examples of consuming `TethysFlow` stores in external Julia projects.
 
