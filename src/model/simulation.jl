@@ -256,12 +256,12 @@ in interior cells and the explicit bottom friction / drag Courant limit.
 ```
 The composite stability index returned is:
 ```math
-\\text{CFL} = \\max(\\text{CFL}_{\\text{adv}}, 0.5 \\, \\text{CFL}_{\\text{drag}})
+\\text{CFL} = \\max(\\text{CFL}_{\\text{adv}}, \\text{CFL}_{\\text{drag}})
 ```
 
 # What the composite number is, in practice
 The two terms are not comparable in size. The drag term ratio is
-\$0.5 \\, C_d |u| \\Delta t / (|v| \\Delta t / \\Delta y) \\cdot \\Delta z_{\\min}^{-1} = 0.5 \\, C_d \\Delta y / \\Delta z_{\\min}\$: on a shelf grid with \$\\Delta y = 4.2\\text{ km}\$ and \$\\Delta z_{\\min} = 5\\text{ m}\$, the drag term is the larger of the two at EVERY speed, and the advective Courant number sits below the target while the reported figure tracks the target. The controller protects against explicit quadratic bottom drag on the shallowest active cell.
+\$C_d |u| \\Delta t / (|v| \\Delta t / \\Delta y) \\cdot \\Delta z_{\\min}^{-1} = C_d \\Delta y / \\Delta z_{\\min}\$: on a shelf grid with \$\\Delta y = 4.2\\text{ km}\$ and \$\\Delta z_{\\min} = 5\\text{ m}\$, the drag term is the larger of the two at EVERY speed, and the advective Courant number sits below the target while the reported figure tracks the target. The controller protects against explicit quadratic bottom drag on the shallowest active cell.
 
 `cd_drag` must be the coefficient the model actually applies. The model has only a
 quadratic `BulkDrag`, so there is no linear drag term here: a linear coefficient in this
@@ -1441,7 +1441,7 @@ end
         cd_drag::Real = 2.5e-3,
         progress_schedule::Union{Real, Int} = 20,
         enable_output::Bool = true,
-        output_dir::AbstractString = "outputs",
+        output_dir::AbstractString = "../lakehouse/TethysFlow/outputs",
         output_filename::AbstractString = "nova_scotia_hydrodynamics.jld2",
         output_schedule::Union{Real, Int} = 100,
         overwrite_existing::Union{Nothing, Bool} = nothing,
@@ -1529,7 +1529,7 @@ function setup_hydrodynamic_simulation(
     cd_drag::Real = 2.5e-3,
     progress_schedule::Union{Real, Int} = 20,
     enable_output::Bool = true,
-    output_path::AbstractString = joinpath("outputs", "nova_scotia_hydrodynamics.jld2"),
+    output_path::AbstractString = joinpath("..", "lakehouse", "TethysFlow", "outputs", "nova_scotia_hydrodynamics.jld2"),
     output_schedule::Union{Real, Int} = 100,
     include_diagnostics::Bool = true,
     overwrite_existing::Union{Nothing, Bool} = nothing,

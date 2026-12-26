@@ -3,8 +3,9 @@ using TethysFlow
 
 @testset "Data Assimilation & Observation Nudging" begin
     repo_root = normpath(joinpath(@__DIR__, ".."))
-    bottom_csv = joinpath(repo_root, "data", "observations", "bottom_temperatures.csv")
-    profiles_csv = joinpath(repo_root, "data", "observations", "profiles.csv")
+    obs_dir = normpath(joinpath(repo_root, "..", "lakehouse", "TethysFlow", "observations"))
+    bottom_csv = joinpath(obs_dir, "bottom_temperatures.csv")
+    profiles_csv = joinpath(obs_dir, "profiles.csv")
 
     @testset "load_observation_csv" begin
         empty_obs = load_observation_csv("")

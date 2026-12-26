@@ -29,7 +29,7 @@ const PROJECTS = dirname(ROOT)
 const HAB_ZARR = joinpath(
     PROJECTS, "lakehouse", "TethysFlow", "scotian_shelf", "outputs", "habitat_daily.zarr"
 )
-const CFA_DIR = joinpath(PROJECTS, "TethysDrift", "data")
+const CFA_DIR = joinpath(PROJECTS, "lakehouse", "TethysDrift", "data")
 const OUT_CSV = joinpath(MEDIA, "regional_hydrography_summary.csv")
 const OUT_FIG = joinpath(MEDIA, "fig_regional_bottom_temp_cycles.png")
 

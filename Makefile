@@ -14,7 +14,7 @@
 #   make clean        remove LaTeX and pandoc intermediates
 #
 # Requirements: Julia (for figures and tests), pandoc, and a LaTeX
-# installation providing xelatex (for the PDF target).
+# installation providing pdflatex (for the PDF target).
 # =============================================================================
 
 PAPER       = TethysFlow

@@ -118,7 +118,7 @@ On GPU runs (`use_gpu = true`), grid coordinate vectors and immersed `bottom_hei
 
 `TethysFlow` solves the hydrostatic primitive equations using the TEOS-10 equation of state (`SeawaterPolynomials.TEOS10EquationOfState`, $\rho_0 = 1025\ \text{kg m}^{-3}$), fifth-order `WENO()` advection for momentum and tracers, and a `SplitExplicitFreeSurface` barotropic-baroclinic solver. Coriolis acceleration uses `HydrostaticSphericalCoriolis` on spherical grids and a beta-plane or $f$-plane approximation at `coriolis_latitude` on projected planar grids.
 
-Vertical mixing is selected via `turbulence_closure` (`"nemotke"` prognostic TKE closure, `"smagorinsky"`, `"amd"`, or constant diffusivity). Under `"nemotke"` or constant diffusivity, horizontal dissipation uses `HorizontalScalarDiffusivity` with `horizontal_viscosity` ($\nu_h$) and `horizontal_diffusivity` ($\kappa_h$); `"smagorinsky"` and `"amd"` apply dynamic eddy closures. Bottom stress uses quadratic `BulkDrag` with coefficient `cd_drag` (default $2.5 \times 10^{-3}$); it enters as an explicit boundary flux, and the adaptive step controller is what protects its stability. Surface wind stress is computed from 10 m winds using Large & Pond (1981) / Garratt (1977) drag. When `bulk_heat_flux = true`, bulk sensible, latent, shortwave, and longwave fluxes are combined with Haney sea-surface temperature relaxation (`sst_damping_coefficient`); otherwise a constant `surface_heat_flux` ($\text{W m}^{-2}$) is applied. Two further surface options are enabled in the production configuration: two-band Jerlov Type III penetrative shortwave radiation (`penetrative_shortwave`) and a 0-layer thermodynamic sea-ice parameterization (`enable_sea_ice`) with freezing-point clamping, brine rejection, ice albedo, and wind attenuation.
+Vertical mixing is selected via `turbulence_closure` (`"catke"` prognostic TKE closure, with `"nemotke"` retained as a legacy alias, `"smagorinsky"`, `"amd"`, or constant diffusivity). Under `"catke"` / `"nemotke"` or constant diffusivity, horizontal dissipation uses `HorizontalScalarDiffusivity` with `horizontal_viscosity` ($\nu_h$) and `horizontal_diffusivity` ($\kappa_h$); `"smagorinsky"` and `"amd"` apply dynamic eddy closures. Bottom stress uses quadratic `BulkDrag` with coefficient `cd_drag` (default $2.5 \times 10^{-3}$); it enters as an explicit boundary flux, and the adaptive step controller is what protects its stability. Surface wind stress is computed from 10 m winds using Large & Pond (1981) / Garratt (1977) drag. When `bulk_heat_flux = true`, bulk sensible, latent, shortwave, and longwave fluxes are combined with Haney sea-surface temperature relaxation (`sst_damping_coefficient`); otherwise a constant `surface_heat_flux` ($\text{W m}^{-2}$) is applied. Two further surface options are enabled in the production configuration: two-band Jerlov Type III penetrative shortwave radiation (`penetrative_shortwave`) and a 0-layer thermodynamic sea-ice parameterization (`enable_sea_ice`) with freezing-point clamping, brine rejection, ice albedo, and wind attenuation.
 
 ### Lateral Boundary Relaxation and Sponge Architecture
 
@@ -134,7 +134,7 @@ and analogously for west, north, and south edges, combined as $\gamma = \max(\ga
 
 $$\mathcal{F}_\psi = -\frac{\gamma}{\tau_{\text{relax}}} (\psi - \psi_{\text{target}})$$
 
-where $\psi \in \{u, v, T, S\}$ and $\tau_{\text{relax}}$ is `sponge_timescale_seconds`. Temperature and salinity relax toward observed boundary hydrography (`glorys12v1` or `woa23`), while momentum relaxes toward observed `uo`/`vo` currents when present or prescribed `u_inflow`/`v_inflow` otherwise.
+where $\psi \in \{u, v, T, S\}$ and $\tau_{\text{relax}}$ is `sponge_timescale_seconds`. Temperature and salinity relax toward observed boundary hydrography (`glorys12v1` or `woa23`), while momentum relaxes toward observed `uo`/`vo` currents when present or prescribed `u_inflow`/`v_inflow` otherwise. All non-`:clamped` `obc_type` labels (including `"flather_chapman"`) install Oceananigans `PerturbationAdvection` (`outflow_timescale = Inf`) rather than a Flather-Chapman radiation condition. When observation assimilation is enabled (`[observations]`), the configured `15 d` window is widened automatically to an effective `±21 d` cutoff (`3σ_t`, `σ_t = 7 d`).
 
 ### GPU Device Kernel Lowering
 
@@ -156,11 +156,11 @@ Downstream particle-tracking consumers such as `TethysDrift` must set `enable_ti
 
 ### Time Stepping, Barotropic Stability, and Checkpointing
 
-With `adaptive_cfl = true`, $\Delta t \in [\Delta t_{\min}, \Delta t_{\max}]$ is governed by the minimum of the advective Courant limit (`target_cfl`), the barotropic gravity-wave Courant limit (`target_wave_cfl`), and the quadratic bottom-drag stability bound $0.5\, c_d |\mathbf{u}| \Delta t$:
+With `adaptive_cfl = true`, $\Delta t \in [\Delta t_{\min}, \Delta t_{\max}]$ is governed by the minimum of the advective Courant limit (`target_cfl`), the barotropic gravity-wave Courant limit (`target_wave_cfl`), and the layer-resolved quadratic bottom-drag stability bound $c_d |\mathbf{u}_h|_{\max, k} \Delta t / \Delta z_k$:
 
 $$\text{CFL}_{\text{wave}} = c \, f_{\text{sub}} \, \Delta t \sqrt{\frac{1}{\Delta x^2} + \frac{1}{\Delta y^2}}, \quad c = \sqrt{g H}$$
 
-Output writing begins after `spinup_hours` of integration. Full model state checkpoints are serialized to `<output_dir>/checkpoints/` every `checkpoint_schedule_seconds` of simulated time; `auto_restart = true` resumes from the latest valid checkpoint when extending `sim_duration_hours`.
+Output writing begins after `spinup_hours` of integration. Hydrodynamic restart checkpoints (prognostic `u`, `v`, `η`, `T`, `S`, `e` only) are serialized to `<output_dir>/checkpoints/` every `checkpoint_schedule_seconds` of simulated time; `auto_restart = true` resumes from the latest valid checkpoint when extending `sim_duration_hours`. Note that the external 0-layer sea-ice thickness `h_ice` is not serialized in JLD2 checkpoints and resets to zero on restart.
 
 ## Output Store Structure and Visualization
 

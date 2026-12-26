@@ -82,7 +82,7 @@ The primary handover product between `TethysFlow` and downstream packages is a d
 - **`w`** (`lon × lat × depth × time`, $\text{m s}^{-1}$): Vertical velocity component (positive upward).
 - **`T`** (`lon × lat × depth × time`, $^\circ\text{C}$): Potential/conservative temperature.
 - **`S`** (`lon × lat × depth × time`, $\text{PSU}$): Practical/absolute salinity.
-- **`eta`**: Free-surface elevation. It is not written by the Zarr output callback, which archives `u, v, w, T, S`; η exists only in the JLD2 restart archive.
+- **`eta`**: Free-surface elevation. It is not written by the Zarr output callback, which archives `u, v, w, T, S`; η exists only in the JLD2 restart archive. Note that JLD2 checkpoints preserve prognostic `(u, v, η, T, S, e)` only; external 0-layer sea-ice thickness `h_ice` is not serialized and resets to zero on restart.
 - **`bottom_height`**: Seabed elevation in metres, negative in the ocean and `>= 0` on land. It is a root attribute (with `bottom_height_shape`), not a Zarr variable.
 
 Dry land columns and sub-seabed cells ($z_k < z_{\text{bed}}(i, j)$, or any cell where $z_{\text{bed}} \ge 0$) are masked to `NaN` on the native grid before reprojection, and again after it.

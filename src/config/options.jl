@@ -510,7 +510,7 @@ function HydrodynamicOptions(;
     # `output_dir` is canonical; `output_path` is the legacy alias. Resolve them here so
     # every construction path -- not only the TOML reader -- agrees on one location, and a
     # disagreeing pair is an error rather than one silently outranking the other. With
-    # neither given, the historical default "outputs" applies.
+    # neither given, the default "../lakehouse/TethysFlow/outputs" applies.
     _out_dir = strip(String(output_dir))
     _out_path = strip(String(output_path))
     if !isempty(_out_dir) && !isempty(_out_path) &&
@@ -525,7 +525,7 @@ function HydrodynamicOptions(;
     elseif !isempty(_out_path)
         _out_path
     else
-        "outputs"
+        "../lakehouse/TethysFlow/outputs"
     end
 
     return HydrodynamicOptions(

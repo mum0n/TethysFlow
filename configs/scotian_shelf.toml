@@ -136,9 +136,9 @@ s2_v_amp = 0.0                  # Unused with tpxo9 source
 # substep CFL computed from the substepper's actual fractional step size and the
 # diagonal spacing hypot(1/dx, 1/dy) (dx = dy = 2 km).
 #
-# `target_cfl` is the limit on the reported number max(advective, 0.5 * drag). The
+# `target_cfl` is the limit on the reported number max(advective, drag). The
 # advective term is |u| Δt / Δx with Δx = 2 km; the drag term is
-# 0.5 * cd * |u| * Δt / Δz_k, evaluated only on layers that contain seabed faces and
+# cd * |u| * Δt / Δz_k, evaluated only on layers that contain seabed faces and
 # with each layer's own thickness. At Δt = 600 s advection reaches 0.55 at
 # |u| ≈ 1.8 m/s, while drag with a bottom layer tens of metres thick stays below it
 # for any realistic current. The controller therefore protects advection, and the

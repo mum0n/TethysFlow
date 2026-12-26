@@ -136,8 +136,8 @@ seed = 42                     # Master RNG seed
 
 [observations]
 # Optional observation files used to guide hydrodynamics. Empty path disables.
-bottom_temperature_file = "data/observations/bottom_temperatures.csv"
-profile_file = "data/observations/profiles.csv"
+bottom_temperature_file = "../lakehouse/TethysFlow/observations/bottom_temperatures.csv"
+profile_file = "../lakehouse/TethysFlow/observations/profiles.csv"
 assimilation_method = "optimal_interpolation"  # "nudging", "optimal_interpolation", "none"
 nudging_tau_seconds = 3600.0
 qc_vmin = -5.0
