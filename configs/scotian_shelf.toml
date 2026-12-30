@@ -15,7 +15,7 @@
 # encompassing the Scotian Shelf, southern Gulf of St. Lawrence, and SW Newfoundland shelf.
 lon_min = -72.0               # Western data-envelope edge (°E)
 lon_max = -51.5               # Eastern data-envelope edge (°E; includes southern NFLD shelf)
-lat_min = 39.0                # Southern data-envelope edge (°N; envelopes offshore abyssal margin)
+lat_min = 40.0                # Southern data-envelope edge (°N; encloses 40.06°N corner & stays inside NWA soundings [40, 64]°N)
 lat_max = 52.5                # Northern data-envelope edge (°N; encompasses southern Gulf of St. Lawrence)
 z_min = -500.0                # Maximum modeled depth (resolves full ~450-500 m Laurentian Channel trough)
 z_max = 0.0                   # Free surface elevation; [grid] depths starts at the surface.
@@ -97,7 +97,7 @@ active_boundaries = ["east", "west", "south", "north"] # Open all ocean edges (i
 # GLORYS input must cover the full rotated 1152 x 896 km model footprint plus margin.
 embedding_lon_min = -72.0
 embedding_lon_max = -51.5
-embedding_lat_min = 39.0
+embedding_lat_min = 40.0
 embedding_lat_max = 52.5
 # The momentum boundary relaxes toward the OBSERVED velocity when the boundary source
 # carries one, and GLORYS12V1 does (uo, vo). `u_inflow`/`v_inflow` are the fallback for

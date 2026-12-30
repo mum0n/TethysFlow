@@ -23,7 +23,7 @@
 [domain]
 lon_min = -72.0
 lon_max = -51.5
-lat_min = 39.0
+lat_min = 40.0                # Encloses 40.06°N grid corner & stays inside NWA soundings [40, 64]°N
 lat_max = 52.5
 z_min = -500.0
 z_max = 0.0
@@ -82,7 +82,7 @@ sponge_timescale_seconds = 3600.0
 active_boundaries = ["east", "west", "south", "north"]
 embedding_lon_min = -72.0
 embedding_lon_max = -51.5
-embedding_lat_min = 39.0
+embedding_lat_min = 40.0
 embedding_lat_max = 52.5
 u_inflow = -0.10
 v_inflow = 0.0
