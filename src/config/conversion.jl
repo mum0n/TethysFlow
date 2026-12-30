@@ -666,6 +666,7 @@ function configuration_to_options(config_dict::AbstractDict;
         target_wave_cfl = Float64(get_val("hydrodynamics", "target_wave_cfl", 0.20)),
         obs_bottom_temperature_file = String(get_val("observations", "bottom_temperature_file", "")),
         obs_profile_file = String(get_val("observations", "profile_file", "")),
+        obs_mooring_file = String(get_val("observations", "mooring_file", "")),
         obs_assimilation_method = Symbol(lowercase(strip(String(
             get_val("observations", "assimilation_method", "none"))))),
         obs_nudging_tau = Float64(get_val("observations", "nudging_tau_seconds", 3600.0)),
@@ -673,6 +674,12 @@ function configuration_to_options(config_dict::AbstractDict;
         obs_qc_vmax = Float64(get_val("observations", "qc_vmax", 40.0)),
         obs_B = Float64(get_val("observations", "B", 1.0)),
         obs_R = Float64(get_val("observations", "R", 1.0)),
+        obs_source_bias_T = Dict{String, Float64}(
+            String(k) => Float64(v) for (k, v) in get_val("observations", "source_bias_T", Dict{String, Any}())
+        ),
+        obs_source_bias_S = Dict{String, Float64}(
+            String(k) => Float64(v) for (k, v) in get_val("observations", "source_bias_S", Dict{String, Any}())
+        ),
         turbulence_closure = turb_closure,
         overrides...
     )
@@ -795,12 +802,15 @@ function options_to_configuration(opts::HydrodynamicOptions)::Dict{String, Any}
         "observations" => Dict{String, Any}(
             "bottom_temperature_file" => opts.obs_bottom_temperature_file,
             "profile_file" => opts.obs_profile_file,
+            "mooring_file" => opts.obs_mooring_file,
             "assimilation_method" => string(opts.obs_assimilation_method),
             "nudging_tau_seconds" => opts.obs_nudging_tau,
             "qc_vmin" => opts.obs_qc_vmin,
             "qc_vmax" => opts.obs_qc_vmax,
             "B" => opts.obs_B,
-            "R" => opts.obs_R
+            "R" => opts.obs_R,
+            "source_bias_T" => opts.obs_source_bias_T,
+            "source_bias_S" => opts.obs_source_bias_S
         ),
         "storage" => Dict{String, Any}(
             "output_dir" => opts.output_dir,

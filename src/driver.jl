@@ -1194,35 +1194,58 @@ function run_segment_model(;
                 (isfile(ps) || isdir(ps)) && return ps
                 cand = joinpath(opts.input_dir, ps)
                 (isfile(cand) || isdir(cand)) && return cand
+                shared = joinpath(Tethys.store_root(), "ingested", ps)
+                (isfile(shared) || isdir(shared)) && return shared
                 return ps
             end
             bot_path = resolve_obs_path(opts.obs_bottom_temperature_file)
             prof_path = resolve_obs_path(opts.obs_profile_file)
+            moor_path = resolve_obs_path(opts.obs_mooring_file)
 
             bobs_T = load_observation_store(
                 bot_path; t0 = t0_dt, t_start_sec = t_lo, t_end_sec = t_hi,
                 lon_range = opts.domain_lon, lat_range = opts.domain_lat,
-                variable = :temperature
+                variable = :temperature, bias_offsets = opts.obs_source_bias_T
             )
             pobs_T = load_observation_store(
                 prof_path; t0 = t0_dt, t_start_sec = t_lo, t_end_sec = t_hi,
                 lon_range = opts.domain_lon, lat_range = opts.domain_lat,
-                variable = :temperature
+                variable = :temperature, bias_offsets = opts.obs_source_bias_T
             )
             pobs_S = load_observation_store(
                 prof_path; t0 = t0_dt, t_start_sec = t_lo, t_end_sec = t_hi,
                 lon_range = opts.domain_lon, lat_range = opts.domain_lat,
-                variable = :salinity
+                variable = :salinity, bias_offsets = opts.obs_source_bias_S
+            )
+            mobs_T = load_observation_store(
+                moor_path; t0 = t0_dt, t_start_sec = t_lo, t_end_sec = t_hi,
+                lon_range = opts.domain_lon, lat_range = opts.domain_lat,
+                variable = :temperature, bias_offsets = opts.obs_source_bias_T
+            )
+            mobs_S = load_observation_store(
+                moor_path; t0 = t0_dt, t_start_sec = t_lo, t_end_sec = t_hi,
+                lon_range = opts.domain_lon, lat_range = opts.domain_lat,
+                variable = :salinity, bias_offsets = opts.obs_source_bias_S
             )
 
             obs_T = (
-                lon = vcat(bobs_T.lon, pobs_T.lon),
-                lat = vcat(bobs_T.lat, pobs_T.lat),
-                time = vcat(bobs_T.time, pobs_T.time),
-                depth = vcat(bobs_T.depth, pobs_T.depth),
-                value = vcat(bobs_T.value, pobs_T.value),
+                lon = vcat(bobs_T.lon, pobs_T.lon, mobs_T.lon),
+                lat = vcat(bobs_T.lat, pobs_T.lat, mobs_T.lat),
+                time = vcat(bobs_T.time, pobs_T.time, mobs_T.time),
+                depth = vcat(bobs_T.depth, pobs_T.depth, mobs_T.depth),
+                value = vcat(bobs_T.value, pobs_T.value, mobs_T.value),
             )
-            clamp_bot_T = vcat(trues(length(bobs_T.value)), falses(length(pobs_T.value)))
+            obs_S = (
+                lon = vcat(pobs_S.lon, mobs_S.lon),
+                lat = vcat(pobs_S.lat, mobs_S.lat),
+                time = vcat(pobs_S.time, mobs_S.time),
+                depth = vcat(pobs_S.depth, mobs_S.depth),
+                value = vcat(pobs_S.value, mobs_S.value),
+            )
+            clamp_bot_T = vcat(
+                trues(length(bobs_T.value)),
+                falses(length(pobs_T.value) + length(mobs_T.value))
+            )
             r_eff = opts.obs_assimilation_method === :optimal_interpolation ? opts.obs_R : 0.0
 
             f_pairs = Pair{Symbol, Any}[]
@@ -1247,9 +1270,9 @@ function run_segment_model(;
                     push!(obs_updaters, res_T.updater)
                 end
             end
-            if !isempty(pobs_S.value)
+            if !isempty(obs_S.value)
                 res_S = build_gridded_observation_nudging(
-                    target_grid, pobs_S;
+                    target_grid, obs_S;
                     tracer_name = :S,
                     tau = opts.obs_nudging_tau,
                     B = opts.obs_B,
@@ -1260,8 +1283,8 @@ function run_segment_model(;
                     time_sigma_seconds = 7.0 * 86400.0,
                     projection = proj,
                     clamp_to_bottom = false,
-                    vmin = opts.obs_qc_vmin,
-                    vmax = opts.obs_qc_vmax,
+                    vmin = 0.0,
+                    vmax = 45.0,
                 )
                 if !isnothing(res_S)
                     push!(f_pairs, :S => res_S.forcing)
@@ -1273,7 +1296,8 @@ function run_segment_model(;
                 println(
                     "Observation assimilation ($(opts.obs_assimilation_method)): " *
                     "$(length(bobs_T.value)) bottom T, $(length(pobs_T.value)) profile T, " *
-                    "$(length(pobs_S.value)) profile S records selected for focus window."
+                    "$(length(pobs_S.value)) profile S, $(length(mobs_T.value)) mooring T, " *
+                    "$(length(mobs_S.value)) mooring S records selected for focus window."
                 )
             else
                 println("Observation assimilation ($(opts.obs_assimilation_method)): " *

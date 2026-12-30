@@ -564,7 +564,8 @@ function load_observation_store(
     variable::Symbol = :temperature,
     holdout_fraction::Real = 0.0,
     holdout_seed::Int = 42,
-    return_holdout::Bool = false
+    return_holdout::Bool = false,
+    bias_offsets::AbstractDict{<:AbstractString, <:Real} = Dict{String, Float64}()
 )
     hf = Float64(holdout_fraction)
     (0.0 <= hf <= 1.0) || throw(ArgumentError(
@@ -576,7 +577,8 @@ function load_observation_store(
     ))
     empty_res = (
         lon = Float64[], lat = Float64[], time = Float64[],
-        depth = Float64[], value = Float64[]
+        depth = Float64[], value = Float64[],
+        source = String[], station_id = String[]
     )
     p = strip(String(path))
     isempty(p) && return empty_res
@@ -608,9 +610,11 @@ function load_observation_store(
                 keep[i] = return_holdout ? is_ho : !is_ho
             end
         end
+        n_k = count(keep)
         return (
             lon = raw.lon[keep], lat = raw.lat[keep], time = raw.time[keep],
-            depth = raw.depth[keep], value = raw.value[keep]
+            depth = raw.depth[keep], value = raw.value[keep],
+            source = fill("csv", n_k), station_id = fill("", n_k)
         )
     end
 
@@ -631,6 +635,8 @@ function load_observation_store(
     times = Float64[]
     depths = Float64[]
     vals = Float64[]
+    sources = String[]
+    stations = String[]
 
     for fp in pq_files
         ds = Tethys.Parquet2.Dataset(fp)
@@ -642,6 +648,8 @@ function load_observation_store(
         t_v = df[!, :time_unix]
         d_v = df[!, :depth]
         val_v = df[!, val_col]
+        src_v = (:source in col_names) ? df[!, :source] : nothing
+        st_v = (:station_id in col_names) ? df[!, :station_id] : nothing
 
         @inbounds for i in 1:nrow(df)
             v = val_v[i]
@@ -670,15 +678,31 @@ function load_observation_store(
                 )
                 (return_holdout ? is_ho : !is_ho) || continue
             end
+            src_s = isnothing(src_v) || ismissing(src_v[i]) ? "" : String(src_v[i])
+            st_s = isnothing(st_v) || ismissing(st_v[i]) ? "" : String(st_v[i])
+            v_adj = Float64(v)
+            if !isempty(bias_offsets)
+                sub_k = isempty(st_s) ? "" : "$(src_s):$(st_s)"
+                if !isempty(sub_k) && haskey(bias_offsets, sub_k)
+                    v_adj -= Float64(bias_offsets[sub_k])
+                elseif haskey(bias_offsets, src_s)
+                    v_adj -= Float64(bias_offsets[src_s])
+                end
+            end
             push!(lons, lo_f)
             push!(lats, la_f)
             push!(times, t_rel)
             push!(depths, dp_f)
-            push!(vals, Float64(v))
+            push!(vals, v_adj)
+            push!(sources, src_s)
+            push!(stations, st_s)
         end
     end
 
-    return (lon = lons, lat = lats, time = times, depth = depths, value = vals)
+    return (
+        lon = lons, lat = lats, time = times, depth = depths, value = vals,
+        source = sources, station_id = stations
+    )
 end
 
 """

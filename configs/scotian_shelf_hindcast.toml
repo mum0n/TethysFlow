@@ -1,0 +1,160 @@
+# =============================================================================
+# TethysFlow - Scotian Shelf Multi-Decadal Year-by-Year Hindcast Template
+# =============================================================================
+# Template configuration based on `scotian_shelf.toml` for sequential yearly
+# hindcasts (1996 to 2026) driven by `scripts/run_scotian_shelf_hindcast.jl`
+# (or `make hindcast`).
+#
+# For each calendar year Y, the runner overrides:
+#   - [data] wind_time_iso        -> "(Y-1)-12-01T00:00:00Z" (31-day Dec spin-up)
+#   - [hydrodynamics] spinup_hours -> 744.0
+#   - [hydrodynamics] sim_duration_hours -> 8760.0 / 8784.0 (leap) / 7296.0 (2026)
+#   - [storage] output_dir        -> "<output_root>/year=Y"
+#
+# Each year downloads only its own ERA5 winds and GLORYS12V1 boundary subset,
+# assimilates the harmonized CIOOS Atlantic + legacy bottom-temperature store,
+# writes outputs to its own directory, and continues to the next year.
+#
+#   make hindcast                           # run 1996:2026
+#   make hindcast HINDCAST_YEARS=2020:2026  # run a subset of years
+#   make hindcast-dry-run                   # preview yearly schedule
+# =============================================================================
+
+[domain]
+lon_min = -72.0
+lon_max = -51.5
+lat_min = 39.0
+lat_max = 52.5
+z_min = -500.0
+z_max = 0.0
+buffer_km = 50.0
+
+crs = "lambert"
+rotation_deg = 24.5
+lambert_lat1 = 42.5
+lambert_lat2 = 48.5
+lon_center = -61.5
+lat_center = 45.95
+extent_along_shelf_km = 1152.0
+extent_cross_shelf_km = 896.0
+
+[grid]
+nx = 576
+ny = 448
+vertical_stretching_mode = "oceananigans"
+nz_above = 0
+vertical_break_depth = 350.0
+vertical_grid_file = ""
+nz = 32
+depths = [
+    0.0, 3.0, 6.5, 10.5, 15.0, 20.0, 25.5, 31.5, 38.5, 46.5,
+    55.5, 66.0, 78.0, 91.5, 107.0, 125.0, 144.0, 164.0, 184.0, 204.0,
+    224.0, 244.0, 264.0, 284.0, 304.0, 324.0, 344.0, 364.0, 382.0, 400.0,
+    430.0, 463.0, 500.0
+]
+
+[bathymetry]
+inshore_depth = 10.0
+shelf_slope = 180.0
+mask_bay_of_fundy = true
+smoothing_passes = 2
+
+[data]
+bathy_source = "nwa_bathymetry"
+coastline_source = "natural_earth_10m"
+wind_source = "open_meteo"
+wind_time_iso = "1995-12-01T00:00:00Z" # Overridden per year by run_scotian_shelf_hindcast.jl
+hydrography_source = "glorys12v1"
+hydrography_month = 0
+
+[atmosphere]
+source = "open_meteo"
+bulk_heat_flux = true
+penetrative_shortwave = true
+enable_sea_ice = true
+sss_restoring_timescale = 2592000.0
+
+[boundaries]
+method = "relaxation"
+obc_type = "flather_chapman"
+ocean_boundary_source = "glorys12v1"
+sponge_timescale_seconds = 3600.0
+active_boundaries = ["east", "west", "south", "north"]
+embedding_lon_min = -72.0
+embedding_lon_max = -51.5
+embedding_lat_min = 39.0
+embedding_lat_max = 52.5
+u_inflow = -0.10
+v_inflow = 0.0
+
+[tides]
+enable_tides = true
+tides_source = "tpxo9"
+tidal_placement = "boundary"
+tidal_relaxation_timescale = 3600.0
+tidal_constituents = ["M2", "S2", "N2"]
+tidal_u_amp = 0.0
+tidal_v_amp = 0.0
+s2_u_amp = 0.0
+s2_v_amp = 0.0
+
+[hydrodynamics]
+turbulence_closure = "nemotke"
+cd_drag = 2.5e-3
+horizontal_viscosity = 200.0
+horizontal_diffusivity = 5.0
+sim_duration_hours = 8760.0       # Overridden per year (8760, 8784 leap, 7296 for partial 2026)
+divergence_velocity_limit = 5.0
+sim_dt_seconds = 30.0
+min_dt_seconds = 5.0
+max_dt_seconds = 600.0
+adaptive_cfl = true
+target_cfl = 0.55
+target_wave_cfl = 0.70
+surface_heat_flux = 50.0
+sst_damping_coefficient = 15.0
+max_flow_snapshots = 400
+max_current_speed = 2.0
+spinup_hours = 744.0              # 31-day Dec (Y-1) spin-up; first Zarr snapshot = Y-01-01
+hydro_model_file = ""
+reuse_hydro = false
+
+[storage]
+output_dir = "../lakehouse/TethysFlow/scotian_shelf_hindcast" # Root dir; runner appends /year=YYYY
+output_schedule_seconds = 10800.0
+progress_schedule_seconds = 3600.0
+max_save_depth = 500.0
+enable_checkpoint = true
+checkpoint_prefix = "scotian_shelf_hindcast_checkpoint"
+checkpoint_schedule_seconds = 432000.0
+checkpoint_cleanup = false
+checkpoint_keep = 3
+
+compression_codec = "zstd"
+compression_level = 7
+compression_shuffle = 1
+
+[visualization]
+animate_hydro = true
+anim_variable = "temperature"
+anim_depth = "bottom"
+anim_format = "mp4"
+anim_fps = 1
+
+[observations]
+# Harmonized CIOOS Atlantic (1996-2026) + deduplicated legacy bottom temperature.
+assimilation_method = "optimal_interpolation"
+bottom_temperature_file = "../lakehouse/Tethys/ingested/observations/bottom"
+profile_file = "../lakehouse/Tethys/ingested/observations/profiles"
+# Keep moorings empty by default so fixed moorings remain independent Eulerian groundtruth.
+mooring_file = ""
+nudging_tau_seconds = 86400.0
+B = 1.0
+R = 1.0
+qc_vmin = -2.5
+qc_vmax = 35.0
+
+[runtype]
+use_gpu = true
+fallback_to_cpu = false
+seed = 42

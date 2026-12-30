@@ -9,6 +9,8 @@
 #   make epub         build an EPUB version
 #   make test         run the Julia test suite
 #   make instantiate  instantiate the Julia project environment
+#   make hindcast     run 1996-2026 Scotian Shelf hindcast one year at a time
+#   make hindcast-dry-run  preview the yearly hindcast schedule without running
 #   make gh-pages     publish the temperature animation to the gh-pages branch
 #   make view         open the PDF
 #   make clean        remove LaTeX and pandoc intermediates
@@ -41,11 +43,17 @@ GH_PAGES_REMOTE ?= origin
 GH_PAGES_DIR    ?= .gh-pages
 PAGES_BRANCH    ?= gh-pages
 
+# Multi-year Scotian Shelf hindcast (1996-2026, one year per directory).
+HINDCAST_YEARS  ?= 1996:2026
+HINDCAST_CONFIG ?= configs/scotian_shelf_hindcast.toml
+HINDCAST_OUT    ?= ../lakehouse/TethysFlow/scotian_shelf_hindcast
+HINDCAST_FLAGS  ?=
+
 PANDOC_COMMON = --from=markdown+tex_math_dollars+tex_math_single_backslash --citeproc --bibliography=$(BIB)
 PANDOC_PDF    = $(PANDOC_COMMON) --standalone --pdf-engine=$(PDFENGINE) --listings
 PANDOC_HTML   = $(PANDOC_COMMON) --standalone --to=html5 --mathjax --embed-resources
 
-.PHONY: all figures pdf html docx epub test instantiate gh-pages view clean
+.PHONY: all figures pdf html docx epub test instantiate hindcast hindcast-dry-run gh-pages view clean
 
 all: pdf
 
@@ -80,6 +88,20 @@ instantiate:
 
 test:
 	$(JULIA) --project=$(PROJECT) -e "using Pkg; Pkg.test()"
+
+# ---- Multi-year Scotian Shelf hindcast (1996-2026) --------------------------
+
+hindcast:
+	$(JULIA) --project=$(PROJECT) scripts/run_scotian_shelf_hindcast.jl \
+		--config=$(HINDCAST_CONFIG) \
+		--output-root=$(HINDCAST_OUT) \
+		--years=$(HINDCAST_YEARS) $(HINDCAST_FLAGS)
+
+hindcast-dry-run:
+	$(JULIA) --project=$(PROJECT) scripts/run_scotian_shelf_hindcast.jl \
+		--config=$(HINDCAST_CONFIG) \
+		--output-root=$(HINDCAST_OUT) \
+		--years=$(HINDCAST_YEARS) $(HINDCAST_FLAGS) --dry-run
 
 # ---- Animation publication --------------------------------------------------
 # Publishes the hydrodynamic temperature animation, viewer index.html, and

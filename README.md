@@ -184,8 +184,20 @@ See [`TethysFlowApi.md`](TethysFlowApi.md) for exported functions, output schema
 
 | Configuration | Grid Type | Resolution / Size | Primary Data Sources | Purpose |
 |---|---|---|---|---|
-| [`configs/scotian_shelf.toml`](configs/scotian_shelf.toml) | Rotated Lambert Conformal Conic | $576 \times 448 \times 32$ ($500\,\text{m}$ floor) | NWA soundings, GLORYS12V1, Open-Meteo (ERA5), TPXO9 | Scotian Shelf production run |
+| [`configs/scotian_shelf.toml`](configs/scotian_shelf.toml) | Rotated Lambert Conformal Conic | $576 \times 448 \times 32$ ($500\,\text{m}$ floor) | NWA soundings, GLORYS12V1, Open-Meteo (ERA5), TPXO9, CIOOS 2026 | Single-year 2026 Scotian Shelf production run |
+| [`configs/scotian_shelf_hindcast.toml`](configs/scotian_shelf_hindcast.toml) | Rotated Lambert Conformal Conic | $576 \times 448 \times 32$ ($500\,\text{m}$ floor) | NWA soundings, GLORYS12V1, Open-Meteo (ERA5), TPXO9, CIOOS 1996-2026 | Year-by-year 1996 to 2026 Scotian Shelf hindcast template |
 | [`configs/default.toml`](configs/default.toml) | Geographic | $32 \times 38 \times 8$ ($1500\,\text{m}$ floor) | ETOPO2022, WOA23, Open-Meteo | Keyless Cape Breton demonstration |
+
+### Year-by-Year Multi-Decadal Hindcast (1996 to 2026)
+
+[`scripts/run_scotian_shelf_hindcast.jl`](scripts/run_scotian_shelf_hindcast.jl) runs [`configs/scotian_shelf_hindcast.toml`](configs/scotian_shelf_hindcast.toml) sequentially one calendar year at a time into separate lakehouse directories (`../lakehouse/TethysFlow/scotian_shelf_hindcast/year=YYYY/`). For each year $Y$, the script writes a resolved yearly config with a 31-day December $(Y-1)$ pre-spinup (`wind_time_iso = "(Y-1)-12-01T00:00:00Z"`, `spinup_hours = 744.0`) and exact calendar duration (`8760` h, `8784` h in leap years, or `7296` h for partial 2026 through October), then launches `TethysFlowRun.jl` in a fresh Julia subprocess so each year downloads only its own ERA5 winds and GLORYS12V1 boundary subset and releases GPU memory before starting the next year. Completed years write `run_complete.toml` and are skipped automatically on resume (pass `--force` to rerun).
+
+```powershell
+make hindcast-dry-run                                        # preview 1996-2026 schedule
+make hindcast                                                # run all years 1996:2026
+make hindcast HINDCAST_YEARS=2020:2026                       # run a year subset
+make hindcast HINDCAST_YEARS=2026 HINDCAST_FLAGS="--no-viz"  # simulation only (skip animations)
+```
 
 Key TOML parameters:
 
@@ -195,4 +207,5 @@ Key TOML parameters:
 - **`[boundaries] ocean_boundary_source`**: `"glorys12v1"` for full tracer and current boundary forcing (requires credentials), `"woa23"` for keyless tracer-only climatology, or `"synthetic"` for idealized profiles.
 - **`[data] bathy_source`**: `"nwa_bathymetry"` for regional shelf soundings or `"etopo2022"` for global ~450 m relief.
 - **`[hydrodynamics] turbulence_closure`, `horizontal_viscosity`, `horizontal_diffusivity`**: Control vertical mixing complexity and horizontal numerical damping.
-- **`[grid] depths`**: Explicit vertical interface list; refining spacing in the upper 0–50 m improves mixed-layer and pycnocline representation at the cost of tighter vertical CFL constraints.
+- **`[grid] depths`**: Explicit vertical interface list; refining spacing in the upper 0 to 50 m improves mixed-layer and pycnocline representation at the cost of tighter vertical CFL constraints.
+- **`[observations]`**: Controls time-windowed 3D observation nudging / optimal interpolation (`assimilation_method`, `bottom_temperature_file`, `profile_file`, `mooring_file`, `nudging_tau_seconds`, `B`, `R`, `qc_vmin`, `qc_vmax`). Relative paths such as `"observations/bottom"`, `"observations/profiles"`, and `"observations/moorings"` resolve first against `<input_dir>` and then against the shared `Tethys` lakehouse (`lakehouse/Tethys/ingested/`). Keeping `mooring_file = ""` reserves fixed moorings as independent continuous Eulerian groundtruth. Per-source or per-`source:station_id` additive sensor bias corrections can be supplied via optional `source_bias_T` and `source_bias_S` tables (subtracted at load time by `load_observation_store`, which also preserves `source` and `station_id` provenance on every loaded record).

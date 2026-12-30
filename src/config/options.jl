@@ -337,14 +337,17 @@ struct HydrodynamicOptions
     extent_y_km              :: Float64  # cross-frame extent in km (if rotated)
     coriolis_latitude        :: Float64  # reference latitude for Coriolis parameter (°N)
     target_wave_cfl          :: Float64  # target barotropic gravity-wave CFL
-    obs_bottom_temperature_file :: String # optional CSV path for bottom temperature obs
-    obs_profile_file         :: String   # optional CSV path for profile observations
+    obs_bottom_temperature_file :: String # optional path for bottom temperature obs
+    obs_profile_file         :: String   # optional path for profile observations
+    obs_mooring_file         :: String   # optional path for moored CTD observations (empty = hold out for groundtruth)
     obs_assimilation_method  :: Symbol   # :none | :nudging | :optimal_interpolation
     obs_nudging_tau          :: Float64  # observation nudging timescale (s)
     obs_qc_vmin              :: Float64  # minimum valid observation value
     obs_qc_vmax              :: Float64  # maximum valid observation value
     obs_B                    :: Float64  # background error variance for OI
     obs_R                    :: Float64  # observation error variance for OI
+    obs_source_bias_T        :: Dict{String, Float64} # per-source additive T bias offsets (°C)
+    obs_source_bias_S        :: Dict{String, Float64} # per-source additive S bias offsets (PSU)
     turbulence_closure       :: Symbol   # :smagorinsky | :catke | :nemotke
 end
 
@@ -486,12 +489,15 @@ function HydrodynamicOptions(;
     target_wave_cfl          :: Real = 0.20,
     obs_bottom_temperature_file :: AbstractString = "",
     obs_profile_file         :: AbstractString = "",
+    obs_mooring_file         :: AbstractString = "",
     obs_assimilation_method  :: Symbol = :none,
     obs_nudging_tau          :: Real = 3600.0,
     obs_qc_vmin              :: Real = -5.0,
     obs_qc_vmax              :: Real = 40.0,
     obs_B                    :: Real = 1.0,
     obs_R                    :: Real = 1.0,
+    obs_source_bias_T        :: AbstractDict = Dict{String, Float64}(),
+    obs_source_bias_S        :: AbstractDict = Dict{String, Float64}(),
     turbulence_closure       :: Symbol = :smagorinsky
 )
     resolved_cp_prefix = if !isempty(strip(checkpoint_prefix)) && checkpoint_prefix != "checkpoint"
@@ -666,12 +672,15 @@ function HydrodynamicOptions(;
         Float64(target_wave_cfl),
         String(obs_bottom_temperature_file),
         String(obs_profile_file),
+        String(obs_mooring_file),
         obs_assimilation_method,
         Float64(obs_nudging_tau),
         Float64(obs_qc_vmin),
         Float64(obs_qc_vmax),
         Float64(obs_B),
         Float64(obs_R),
+        Dict{String, Float64}(String(k) => Float64(v) for (k, v) in obs_source_bias_T),
+        Dict{String, Float64}(String(k) => Float64(v) for (k, v) in obs_source_bias_S),
         Symbol(lowercase(strip(String(turbulence_closure))))
     )
 end
